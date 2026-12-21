@@ -4,7 +4,7 @@ import { bad, HttpError, notFound, type Q } from "./db.ts";
 import { can, must, notify, paging, route, Where, zDate, zId, zOpt, zOptDate, zText, type User } from "./http.ts";
 import { amountsFrom, computeCase, heirCaseOf, heirTerm, loadValues, type Basis, type HeirBasis } from "./calc.ts";
 import { HEIR_STOP, PAYOUT, RELATION } from "./labels.ts";
-import { DEATH_NOTE, event, today } from "./payroll.ts";
+import { HOLD_NOTE, event, today } from "./payroll.ts";
 import { blindIndex, decText, encText } from "./security.ts";
 
 const zFlag = z.boolean().default(false), keys = <T extends object>(o: T) => Object.keys(o) as [string, ...string[]];
@@ -16,6 +16,7 @@ const zHeir = z.object({
 });
 const CONTACT = ["full_name", "phone", "notes"], ELIGIBLE = ["birth_date", "student", "disabled", "married", "has_income", "remarried", "dependent", "stop_on", "stop_reason"];
 const FLAG: Record<string, string> = { married: "married", hasIncome: "has_income", remarried: "remarried" };
+const monthEnd = (d: string) => new Date(Date.parse(d) + 864e5).getUTCDate() === 1;
 const ageOn = (birth: string, on: string) => Number(on.slice(0, 4)) - Number(birth.slice(0, 4)) - (on.slice(5) < birth.slice(5) ? 1 : 0);
 
 function check(h: any) {
@@ -69,7 +70,7 @@ export async function heirs(app: FastifyInstance) {
       await q("UPDATE pensions SET end_on=$2, end_reason=$3 WHERE id=$1", [p.id, d.died_on, why]);
       // شهر الوفاة: كامل أم حتى يومها؟ لم يُجب المختص بعد، فيبقى معلّقاً ولا يُحسب بالتخمين
       for (const r of await q("SELECT id, status FROM payments WHERE pension_id=$1 AND month = date_trunc('month',$2::date) AND status IN ('due','approved','listed','suspended') FOR UPDATE", [p.id, d.died_on])) {
-        await q("UPDATE payments SET status='suspended', notes=$2 WHERE id=$1", [r.id, DEATH_NOTE]); if (r.status !== "suspended") await event(q, [r.id], u.id, r.status, "suspended", DEATH_NOTE);
+        await q("UPDATE payments SET status='suspended', notes=$2 WHERE id=$1", [r.id, HOLD_NOTE]); if (r.status !== "suspended") await event(q, [r.id], u.id, r.status, "suspended", HOLD_NOTE);
       }
       out = await cutAfter(q, u, p.id, d.died_on, why);
     }
@@ -133,11 +134,10 @@ export async function heirs(app: FastifyInstance) {
     if (!p || !changed.length || p.status === "cancelled") return { ok: true };
     // آخر استحقاق يعيد المحرّك تحديده؛ وحصص الباقين لا تتغير
     const t = heirTerm(n, p.start_on); if (!t.eligible) bad(`بهذه البيانات لا يستحق منذ البداية (${t.reason}) وهذا يخالف القرار المعتمد. سجّل تاريخ التغيّر بدلاً من ذلك`);
-    const died = n.stop_reason === "died" && t.end_on === n.stop_on;
-    if (h.stop_reason === "died") for (const r of await q("SELECT id FROM payments WHERE pension_id=$1 AND status='suspended' AND notes=$2 FOR UPDATE", [p.id, DEATH_NOTE])) if (p.status === "suspended") await q("UPDATE payments SET notes=NULL WHERE id=$1", [r.id]); else { await q("UPDATE payments SET status='due', notes=NULL, list_id=NULL, listed_at=NULL, payout_id=NULL, approved_by=NULL, approved_at=NULL WHERE id=$1", [r.id]); await event(q, [r.id], u.id, "suspended", "due", "تصحيح وفاة الوارث"); }
-    // شهر وفاة الوارث معلّق كشهر وفاة المحامي: لم يحدد المختص بعد هل يُصرف كاملاً
-    if (died) for (const r of await q("SELECT id, status FROM payments WHERE pension_id=$1 AND month = date_trunc('month',$2::date) AND status IN ('due','approved','listed','suspended') FOR UPDATE", [p.id, t.end_on])) { await q("UPDATE payments SET status='suspended', notes=$2 WHERE id=$1", [r.id, DEATH_NOTE]); if (r.status !== "suspended") await event(q, [r.id], u.id, r.status, "suspended", DEATH_NOTE); }
     if (t.end_on === p.end_on) return { end_on: p.end_on, cancelled: 0, overpaid: 0 };
+    // شهر انتهى الاستحقاق في أثنائه يبقى معلّقاً: لم يحدد المختص بعد هل يُصرف كاملاً. وعند تصحيح التاريخ يُفك ما عُلّق
+    for (const r of await q("SELECT id FROM payments WHERE pension_id=$1 AND status='suspended' AND notes=$2 FOR UPDATE", [p.id, HOLD_NOTE])) if (p.status === "suspended") await q("UPDATE payments SET notes=NULL WHERE id=$1", [r.id]); else { await q("UPDATE payments SET status='due', notes=NULL, list_id=NULL, listed_at=NULL, payout_id=NULL, approved_by=NULL, approved_at=NULL WHERE id=$1", [r.id]); await event(q, [r.id], u.id, "suspended", "due", "تصحيح آخر يوم استحقاق"); }
+    if (t.end_on && !monthEnd(t.end_on)) for (const r of await q("SELECT id, status FROM payments WHERE pension_id=$1 AND month = date_trunc('month',$2::date) AND status IN ('due','approved','listed','suspended') FOR UPDATE", [p.id, t.end_on])) { await q("UPDATE payments SET status='suspended', notes=$2 WHERE id=$1", [r.id, HOLD_NOTE]); if (r.status !== "suspended") await event(q, [r.id], u.id, r.status, "suspended", HOLD_NOTE); }
     await q("UPDATE pensions SET end_on=$2, end_reason=$3 WHERE id=$1", [p.id, t.end_on, t.end_reason]);
     await notify(q, h.lawyer_id, ["branch"], "heir_term", `استحقاق الوارث ${n.full_name}`, t.end_on ? `آخر يوم استحقاق ${t.end_on}. ${t.end_reason}` : "الاستحقاق مستمر.", `/lawyers/${h.lawyer_id}?tab=heirs`);
     return { end_on: t.end_on, ...(t.end_on ? await cutAfter(q, u, p.id, t.end_on, `انتهى استحقاق الوارث: ${t.end_reason}`) : { cancelled: 0, overpaid: 0 }) };

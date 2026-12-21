@@ -31,13 +31,19 @@ export function computeCase(c: any, values: Value[]) {
 
 const nextDay = (d: string) => new Date(Date.parse(d + "T00:00:00Z") + 864e5).toISOString().slice(0, 10), prevDay = (d: string) => new Date(Date.parse(d + "T00:00:00Z") - 864e5).toISOString().slice(0, 10);
 const heirCase = (h: any) => ({ name: h.full_name, relation: h.relation, birth: h.birth_date, student: h.student, disabled: h.disabled, married: h.married, hasIncome: h.has_income, remarried: h.remarried, dependent: h.dependent, stopDate: h.stop_on ?? "", stopReason: h.stop_reason ?? "" });
-/** أهلية وارث من بدء معاش الورثة: آخر يوم استحقاق كما يحدده المحرّك (نهاية السنة التي فقد فيها أهليته). */
+/**
+ * أهلية وارث من بدء معاش الورثة، وآخر يوم استحقاق.
+ * الشروط من المحرّك وحده. أما التوقف فمن يوم فقد الشرط (المادتان 30 و32، قرار المالك 2026-12-21) لا من أول السنة التالية كما في الحاسبة:
+ * يحدد المحرّك السنة، ثم يُبحث فيها عن أول يوم يقول إنه غير مستحق.
+ */
 export function heirTerm(h: any, start: string) {
-  const [x] = C.pensionShares([heirCase(h)], start, undefined, Number(start.slice(0, 4)) + 100).list;
-  const end = x.stopFrom ? prevDay(x.stopFrom) : null;
-  // وفاة الوارث تُسقط حصته يومها (المادة 34)، ولا تنتظر أول السنة التالية
-  if (x.eligible && h.stop_reason === "died" && (!end || h.stop_on < end)) return { eligible: true, reason: x.reason as string, end_on: h.stop_on as string, end_reason: "وفاة الوارث" };
-  return { eligible: x.eligible as boolean, reason: x.reason as string, end_on: end, end_reason: end ? (x.stopReason as string) : null };
+  const c = heirCase(h), [x] = C.pensionShares([c], start, undefined, Number(start.slice(0, 4)) + 100).list, out = { eligible: x.eligible as boolean, reason: x.reason as string };
+  if (!x.eligible || !x.stopFrom) return { ...out, end_on: null, end_reason: null };
+  let ok = start, no = prevDay(x.stopFrom); const mid = () => new Date((Date.parse(ok) + Date.parse(no)) / 2).toISOString().slice(0, 10);
+  while (nextDay(ok) < no) { const m = mid(); if (C.heirEligibleAt(c, m).ok) ok = m; else no = m; }
+  // يوم الوفاة نفسه يبقى مستحقاً، كما في وفاة المحامي
+  if (h.stop_reason === "died" && no === h.stop_on) return { ...out, end_on: no, end_reason: "وفاة الوارث" };
+  return { ...out, end_on: ok, end_reason: C.heirEligibleAt(c, no).reason as string };
 }
 /** توزيع معاش المورث على ورثته في اليوم التالي للوفاة. */
 export function heirCaseOf(base: Basis, heirs: any[], diedOn: string, values: Value[]) {
