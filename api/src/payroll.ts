@@ -30,7 +30,7 @@ async function fill(q: Q, month: string, actor: number, lawyer: number | null = 
     SELECT p.id, p.lawyer_id, $1::date,
       -- الشهر الأول الجزئي: الراتب × الأيام المتبقية ÷ 30 مع إهمال الكسر (prorate في محرّك الحساب)
       CASE WHEN p.start_on > $1::date THEN greatest(1, least(a.amount, floor(a.amount * (($1::date + interval '1 month')::date - p.start_on) / 30))) ELSE a.amount END, a.currency, CASE WHEN p.status='suspended' OR h.death THEN 'suspended' ELSE 'due' END, CASE WHEN h.death THEN $3 END
-    FROM pensions p CROSS JOIN LATERAL (SELECT p.kind='own' AND p.end_on IS NOT NULL AND date_trunc('month', p.end_on) = $1::date AS death) h JOIN LATERAL (SELECT amount, currency FROM pension_amounts x WHERE x.pension_id=p.id AND x.effective_from <= greatest($1::date, p.start_on) ORDER BY effective_from DESC, id DESC LIMIT 1) a ON true
+    FROM pensions p CROSS JOIN LATERAL (SELECT p.end_on IS NOT NULL AND date_trunc('month', p.end_on) = $1::date AND (p.kind='own' OR EXISTS (SELECT 1 FROM heirs x WHERE x.id=p.heir_id AND x.stop_reason='died' AND x.stop_on=p.end_on)) AS death) h JOIN LATERAL (SELECT amount, currency FROM pension_amounts x WHERE x.pension_id=p.id AND x.effective_from <= greatest($1::date, p.start_on) ORDER BY effective_from DESC, id DESC LIMIT 1) a ON true
     WHERE p.status <> 'cancelled' AND p.start_on < ($1::date + interval '1 month') AND (p.end_on IS NULL OR p.end_on >= $1::date) AND p.lawyer_id = coalesce($2::bigint, p.lawyer_id)
     ON CONFLICT (pension_id, month) WHERE status <> 'cancelled' DO NOTHING RETURNING id, status`, [month, lawyer, DEATH_NOTE]);
   for (const st of ["due", "suspended"]) { const ids = rows.filter((r) => r.status === st).map((r) => r.id); if (ids.length) await event(q, ids, actor, null, st, "إنشاء راتب الشهر"); }
@@ -135,7 +135,7 @@ export async function payroll(app: FastifyInstance) {
     if (open.length) bad("وثائق الإيقاف لم تُستكمل أو لم تُقبل بعد: " + open.map((o) => o.name).join("، "));
     await q("UPDATE suspensions SET lifted_on=$2, lift_note=$3, lifted_by=$4, lifted_at=now() WHERE id=$1", [s.id, body.lifted_on, body.note, u.id]);
     await q("UPDATE pensions SET status='active' WHERE id=$1", [id]);
-    const rows = await q("UPDATE payments SET status='due', list_id=NULL, listed_at=NULL, payout_id=NULL, approved_by=NULL, approved_at=NULL WHERE pension_id=$1 AND status='suspended' RETURNING id", [id]); // قرار المالك: تُصرف كل أشهر الإيقاف
+    const rows = await q("UPDATE payments SET status='due', list_id=NULL, listed_at=NULL, payout_id=NULL, approved_by=NULL, approved_at=NULL WHERE pension_id=$1 AND status='suspended' AND notes IS DISTINCT FROM $2 RETURNING id", [id, DEATH_NOTE]); // قرار المالك: تُصرف كل أشهر الإيقاف
     if (rows.length) await event(q, rows.map((r) => r.id), u.id, "suspended", "due", "إعادة تفعيل: تُصرف كل أشهر الإيقاف");
     await notify(q, p.lawyer_id, ["lawyer", "branch"], "pension_reactivated", "أُعيد تفعيل الراتب" + (p.heir ?? ""), `اعتباراً من ${body.lifted_on}. أصبحت رواتب أشهر الإيقاف مستحقة.`, `/lawyers/${p.lawyer_id}`);
     return { released: rows.length };

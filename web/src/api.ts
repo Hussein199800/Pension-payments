@@ -12,7 +12,7 @@ function previewGet(url: string) {
   const [path, qs] = url.split("?"), base = fx[path]; if (base === undefined) throw new ApiError(404, "هذه الصفحة غير مسجّلة في نسخة العرض");
   const out = structuredClone(base), f = new URLSearchParams(qs), rows: any[] | undefined = out.rows; if (!rows) return out;
   const br = fx["/meta"]?.branches.find((b: any) => String(b.id) === f.get("branch"))?.name, st = f.get("status")?.split(",");
-  out.rows = rows.filter((r) => (!f.get("q") || norm(f.get("q")!).split(/\s+/).every((w) => norm(`${r.full_name} ${r.bar_number} ${r.number ?? ""}`).includes(w))) && (!br || r.branch === br) && (!st || st.includes(r.display_status ?? r.pension_status ?? r.status)) && (!f.get("month") || r.month === f.get("month")) && (!f.get("stage") || r.status === f.get("stage")) && (!f.get("list") || String(r.list_id) === f.get("list")));
+  out.rows = rows.filter((r) => (!f.get("q") || norm(f.get("q")!).split(/\s+/).every((w) => norm(`${r.full_name} ${r.bar_number} ${r.number ?? ""}`).includes(w))) && (!br || r.branch === br) && (!st || st.includes(r.display_status ?? r.pension_status ?? r.status)) && (!f.get("kind") || r.kind === f.get("kind")) && (!f.get("month") || r.month === f.get("month")) && (!f.get("stage") || r.status === f.get("stage")) && (!f.get("list") || String(r.list_id) === f.get("list")));
   out.total = out.rows.length; return out;
 }
 export async function api<T = any>(url: string, body?: unknown, method = body === undefined ? "GET" : "POST"): Promise<T> {

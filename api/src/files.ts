@@ -32,8 +32,8 @@ export async function saveDocument(q: Q, u: User, lawyerId: number, f: { name: s
   return d.id as number;
 }
 
-export async function requestDocs(q: Q, u: User, lawyerId: number, types: number[], note: string | null, applicationId: number | null, suspensionId: number | null, heirId: number | null = null) {
-  for (const t of new Set(types)) await q("INSERT INTO document_requests(lawyer_id,application_id,suspension_id,type_id,note,requested_by,heir_id) VALUES ($1,$2,$3,$4,$5,$6,$7)", [lawyerId, applicationId, suspensionId, t, note, u.id, heirId]);
+export async function requestDocs(q: Q, u: User, lawyerId: number, types: number[], note: string | null, applicationId: number | null, suspensionId: number | null, heirId: number | null = null, dueOn: string | null = null) {
+  for (const t of new Set(types)) await q("INSERT INTO document_requests(lawyer_id,application_id,suspension_id,type_id,note,requested_by,heir_id,due_on) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)", [lawyerId, applicationId, suspensionId, t, note, u.id, heirId, dueOn]);
 }
 
 export async function files(app: FastifyInstance) {

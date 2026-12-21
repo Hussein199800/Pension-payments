@@ -17,6 +17,8 @@
   --ink: #0c0d1f; --ink-2: #55566a;
   --ok: #0a6b3a; --ok-bg: #e2f0e7; --info: #1c5585; --info-bg: #e4eef7; --warn: #8f4a00; --warn-bg: #fdebd3;
   --bad: #a8182b; --bad-bg: #fae6e8; --mute: #55566a; --mute-bg: #efeae0;
+  /* فئات الرسوم بالترتيب، مفحوصة لعمى الألوان في الوضعين */
+  --s1: #2f5fae; --s2: #b8792a; --s3: #8a4fc0; --s4: #0a8a5a;
   --r-s: 2px; --r-m: 3px; --r-l: 4px; --shadow: 0 12px 40px rgb(12 13 31 / .18);
 }
 [data-theme="dark"] {
@@ -26,5 +28,6 @@
   --bg: #0c0d1f; --surface: #161a2c; --surface-2: #1c2136; --line: #2c3252; --line-strong: #7a80a0;
   --ink: #f2eadd; --ink-2: #b7b5bb;
   --ok: #7ad3a1; --ok-bg: #173626; --info: #92c4ee; --info-bg: #17304a; --warn: #f3b06a; --warn-bg: #42290f;
-  --bad: #ff9ba6; --bad-bg: #451a21; --mute: #b7b5bb; --mute-bg: #262b45; --shadow: 0 12px 40px rgb(0 0 0 / .5);
+  --bad: #ff9ba6; --bad-bg: #451a21; --mute: #b7b5bb; --mute-bg: #262b45;
+  --s1: #5b8bdc; --s2: #c98f2a; --s3: #a077dd; --s4: #2aa474; --shadow: 0 12px 40px rgb(0 0 0 / .5);
 }

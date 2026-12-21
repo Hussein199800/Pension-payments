@@ -5,12 +5,12 @@ import { chromium, type Browser } from "playwright-core";
 import { config } from "./config.ts";
 import { bad, notFound, type Q } from "./db.ts";
 import { must, route, Where } from "./http.ts";
-import { APP_STATUS, PAY_STATUS, PAYOUT, PENSION_STATUS, RELATION } from "./labels.ts";
+import { AID_KIND, AID_STATUS, APP_STATUS, PAY_STATUS, PAYOUT, PENSION_STATUS, RELATION } from "./labels.ts";
 import { lawyerFilter } from "./lawyers.ts";
 import type { Permission } from "./permissions.ts";
 import { decText } from "./security.ts";
 
-type Col = { k: string; t: string; f?: "money" | "date" | "month" | "app" | "pay" | "pension" | "num" | "relation" | "payout" };
+type Col = { k: string; t: string; f?: "money" | "date" | "month" | "app" | "pay" | "pension" | "num" | "relation" | "payout" | "aid_kind" | "aid_status" };
 type Report = { title: string; perm?: Permission; filters: string[]; cols: Col[]; run: (q: Q, f: any) => Promise<any[]> };
 const who: Col[] = [{ k: "bar_number", t: "الرقم النقابي" }, { k: "full_name", t: "الاسم" }, { k: "branch", t: "الفرع" }];
 const J = "JOIN lawyers l ON l.id=x.lawyer_id JOIN branches b ON b.id=l.branch_id", W = "l.bar_number, l.full_name, b.name branch";
@@ -40,6 +40,8 @@ export const REPORTS: Record<string, Report> = {
       SELECT b.name branch, currency, coalesce(m.active,0) active, coalesce(monthly,0) monthly, coalesce(suspended_monthly,0) suspended_monthly, coalesce(arrears,0) arrears, coalesce(held,0) held FROM m FULL JOIN a USING (branch_id, currency) JOIN branches b ON b.id=branch_id ORDER BY b.id, currency`, w.args); } },
   heirs: { title: "معاشات الورثة", filters: ["branch", "status"], cols: [...who.map((c) => c.k === "full_name" ? { ...c, t: "المورث" } : c), { k: "heir_name", t: "الوارث" }, { k: "relation", t: "الصلة", f: "relation" }, { k: "amount", t: "حصته الشهرية", f: "money" }, { k: "currency", t: "العملة" }, { k: "start_on", t: "من", f: "date" }, { k: "end_on", t: "آخر استحقاق", f: "date" }, { k: "status", t: "الحالة", f: "pension" }],
     run: (q, f) => { const w = br(f).add("x.status = ?", f.status).raw("x.kind='heir'"); return q(`SELECT ${W}, x.heir_name, x.relation, x.amount, x.currency, x.start_on, x.end_on, x.status FROM pensions_v x ${J} ${w.sql} ORDER BY b.id, l.full_name, x.id`, w.args); } },
+  aids: { title: "معونات التقاعد والوفاة", filters: ["branch", "from", "to"], cols: [...who, { k: "kind", t: "النوع", f: "aid_kind" }, { k: "payee", t: "المستفيد" }, { k: "amount", t: "المبلغ", f: "money" }, { k: "currency", t: "العملة" }, { k: "decision_number", t: "القرار" }, { k: "decision_date", t: "تاريخه", f: "date" }, { k: "status", t: "الحالة", f: "aid_status" }, { k: "paid_on", t: "تاريخ الصرف", f: "date" }, { k: "paid_ref", t: "المرجع" }],
+    run: (q, f) => { const w = br(f).raw("x.approved_at IS NOT NULL").add("x.decision_date >= ?::date", f.from).add("x.decision_date <= ?::date", f.to); return q(`SELECT ${W}, x.kind, p.full_name payee, p.amount, x.currency, x.decision_number, x.decision_date, CASE p.status WHEN 'due' THEN 'approved' ELSE p.status END status, p.paid_on, p.paid_ref FROM aid_grants x JOIN aid_payees p ON p.grant_id=x.id ${J} ${w.sql} ORDER BY x.decision_date DESC, x.id, p.id`, w.args); } },
   // كشف الصرف بأرقام الحسابات كاملة: لمن ينشئ قوائم الصرف فقط، وبالطريقة المثبتة لحظة الإدراج
   pay_list: { title: "كشف قائمة الصرف", perm: "payroll.list", filters: ["list"], cols: [{ k: "payee", t: "المستفيد" }, { k: "bar_number", t: "الرقم النقابي" }, { k: "full_name", t: "صاحب الملف" }, { k: "branch", t: "الفرع" }, { k: "method", t: "طريقة الصرف", f: "payout" }, { k: "provider", t: "الجهة" }, { k: "account", t: "رقم الحساب" }, { k: "amount", t: "المبلغ", f: "money" }, { k: "currency", t: "العملة" }, { k: "display_status", t: "الحالة", f: "pay" }],
     run: async (q, f) => { if (!Number(f.list)) bad("اختر القائمة"); const rows = await q(`SELECT coalesce(m.recipient, x.heir_name, l.full_name) payee, ${W}, m.method, m.provider, m.account_enc, x.amount, x.currency, x.display_status FROM payments_v x ${J} LEFT JOIN payout_methods m ON m.id=x.payout_id WHERE x.list_id=$1 ORDER BY m.method, m.provider, payee`, [Number(f.list)]);
@@ -55,37 +57,47 @@ export const REPORTS: Record<string, Report> = {
       UNION ALL SELECT decided_at, 'وفاة', CASE status WHEN 'confirmed' THEN 'توثيق الوفاة' ELSE 'رفض بلاغ الوفاة' END, coalesce(decision_note, certificate_ref) FROM deaths WHERE lawyer_id=$1 AND status <> 'reported'
       UNION ALL SELECT approved_at, 'ورثة', 'اعتماد معاش الورثة', 'القرار '||decision_number||' بتاريخ '||decision_date FROM heir_cases WHERE lawyer_id=$1 AND status='approved'
       UNION ALL SELECT e.at, 'ورثة', e.action||' — '||h.full_name, e.note FROM heir_events e JOIN heirs h ON h.id=e.heir_id WHERE h.lawyer_id=$1
+      UNION ALL SELECT g.approved_at, 'معونة', CASE g.kind WHEN 'death' THEN 'اعتماد معونة الوفاة' ELSE 'اعتماد معونة التقاعد' END, g.amount||' '||g.currency||' — القرار '||g.decision_number FROM aid_grants g WHERE g.lawyer_id=$1 AND g.approved_at IS NOT NULL
+      UNION ALL SELECT g.cancelled_at, 'معونة', 'إلغاء المعونة', g.cancel_note FROM aid_grants g WHERE g.lawyer_id=$1 AND g.cancelled_at IS NOT NULL
+      UNION ALL SELECT p.paid_recorded_at, 'معونة', 'صرف معونة — '||p.full_name, p.amount||' '||g.currency||' بتاريخ '||p.paid_on||' — '||p.paid_ref FROM aid_payees p JOIN aid_grants g ON g.id=p.grant_id WHERE g.lawyer_id=$1 AND p.status='paid'
       UNION ALL SELECT d.uploaded_at, 'وثيقة', t.name, d.file_name FROM documents d JOIN document_types t ON t.id=d.type_id WHERE d.lawyer_id=$1) t ORDER BY t.at, kind`, [Number(f.lawyer)]); } },
 };
 
 const TOKENS = new URL("../../design/tokens.css", import.meta.url), FONT_DIR = new URL("../../design/fonts/", import.meta.url);
 const bidi = (s: string) => s.replace(/(?<![\w-])\d{4}-\d{2}(-\d{2})?(?![\w-])/g, (d) => `\u2066${d.replace(/-/g, "/")}\u2069`).replace(/(?<![\w-])[A-Za-z]+(-\w+)+/g, "\u2066$&\u2069");
-const esc = (v: unknown) => String(v ?? "").replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
+export const esc = (v: unknown) => String(v ?? "").replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
 const money = (v: any) => Number(v).toLocaleString("en-US", { minimumFractionDigits: 0, maximumFractionDigits: 2 });
-const show = (c: Col, v: any) => v == null ? "—" : c.f === "money" ? money(v) : c.f === "month" ? String(v).slice(0, 7) : c.f === "app" ? APP_STATUS[v] : c.f === "pay" ? PAY_STATUS[v] : c.f === "pension" ? PENSION_STATUS[v] : c.f === "relation" ? RELATION[v] : c.f === "payout" ? PAYOUT[v] : String(v);
+const show = (c: Col, v: any) => v == null ? "—" : c.f === "money" ? money(v) : c.f === "month" ? String(v).slice(0, 7) : c.f === "app" ? APP_STATUS[v] : c.f === "pay" ? PAY_STATUS[v] : c.f === "pension" ? PENSION_STATUS[v] : c.f === "relation" ? RELATION[v] : c.f === "payout" ? PAYOUT[v] : c.f === "aid_kind" ? AID_KIND[v] : c.f === "aid_status" ? AID_STATUS[v] : String(v);
 const totals = (r: Report, rows: any[]) => { const m = r.cols.filter((c) => c.f === "money"); if (!m.length) return [];
   return [...new Set(rows.map((x) => x.currency).filter(Boolean))].map((cur) => ({ cur, sums: Object.fromEntries(m.map((c) => [c.k, rows.filter((x) => x.currency === cur).reduce((s, x) => s + Math.round(Number(x[c.k] ?? 0) * 100), 0) / 100])) })); };
 
 let browser: Promise<Browser> | null = null;
 export const closeBrowser = async () => { await (await browser)?.close(); browser = null; };
-async function pdf(html: string) {
+async function pdf(html: string, landscape = true) {
   browser ??= chromium.launch({ executablePath: config.chromium, args: ["--no-sandbox"] }).then((b) => { b.on("disconnected", () => { browser = null; }); return b; }).catch((e) => { browser = null; throw e; });
   const c = await (await browser).newContext({ javaScriptEnabled: false, offline: true });
   try {
     const p = await c.newPage(); await p.setContent(html);
-    return await p.pdf({ format: "A4", landscape: true, printBackground: true, margin: { top: "14mm", bottom: "16mm", left: "10mm", right: "10mm" }, displayHeaderFooter: true, headerTemplate: "<span></span>",
+    return await p.pdf({ format: "A4", landscape, printBackground: true, margin: { top: "14mm", bottom: "16mm", left: "10mm", right: "10mm" }, displayHeaderFooter: true, headerTemplate: "<span></span>",
       footerTemplate: `<div style="font-size:8px;width:100%;text-align:center"><span class="pageNumber"></span> / <span class="totalPages"></span></div>` });
   } finally { await c.close(); }
 }
-function html(r: Report, rows: any[], sub: string, by: string, head: string[], signs: { title: string; name: string }[]) {
+/** ورقة رسمية بترويسة النقابة وشعارها؛ body جاهز ومهرَّب. */
+export function sheet(title: string, sub: string, by: string, head: string[], body: string, extra = "") {
   const css = readFileSync(TOKENS, "utf8").replace(/url\(["']?\.\/fonts\/([\w.-]+)["']?\)/g, (_, f) => `url(data:font/woff2;base64,${readFileSync(new URL(f, FONT_DIR)).toString("base64")})`);
   const logo = readFileSync(new URL("../../design/logo.svg", import.meta.url), "utf8");
   return `<!doctype html><html lang="ar" dir="rtl"><meta charset="utf-8"><style>${css}
   body{font:11px/1.6 var(--font-body);color:var(--ink);margin:0}header{display:flex;align-items:center;gap:12px;border-bottom:2px solid var(--gold);padding-bottom:8px;margin-bottom:12px}header svg{width:64px;height:73px;flex:none}
-  h1{font:700 18px var(--font-display);margin:0;color:var(--brand)}table{width:100%;border-collapse:collapse}th{background:var(--brand);color:var(--on-brand);text-align:start;padding:5px 7px}td{padding:4px 7px;border-bottom:1px solid var(--line)}thead{display:table-header-group}tr{break-inside:avoid}.n{direction:ltr;text-align:right;font-variant-numeric:tabular-nums}tfoot{display:table-row-group;font-weight:700}.signs{display:flex;justify-content:space-around;margin-top:28px;break-inside:avoid;text-align:center}.signs p{margin-top:34px}</style>
-  <header>${logo}<div style="flex:1">${head.map((h) => `<div>${esc(h)}</div>`).join("")}<h1>${esc(r.title)}</h1><div>${esc(bidi(sub))}</div></div><div>${bidi("تاريخ الإصدار: " + new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Damascus" }).format(new Date()))}<br>أصدره: ${esc(by)}<br>عدد السجلات: ${rows.length}</div></header>
-  <table><thead><tr>${r.cols.map((c) => `<th>${c.t}</th>`).join("")}</tr></thead><tbody>${rows.map((x) => `<tr>${r.cols.map((c) => `<td${["money", "date", "month", "num"].includes(c.f ?? "") ? ' class="n"' : ""}>${esc(bidi(show(c, x[c.k])))}</td>`).join("")}</tr>`).join("")}</tbody>
-  <tfoot>${totals(r, rows).map((t) => `<tr>${r.cols.map((c, i) => `<td${c.f === "money" ? ' class="n"' : ""}>${c.f === "money" ? money(t.sums[c.k]) : i === 0 ? "المجموع — " + esc(t.cur) : ""}</td>`).join("")}</tr>`).join("")}</tfoot></table>${signs.length ? `<section class="signs">${signs.map((s) => `<div><b>${esc(s.title)}</b><p>${esc(s.name) || "................................"}</p></div>`).join("")}</section>` : ""}</html>`;
+  h1{font:700 18px var(--font-display);margin:0;color:var(--brand)}table{width:100%;border-collapse:collapse}th{background:var(--brand);color:var(--on-brand);text-align:start;padding:5px 7px}td{padding:4px 7px;border-bottom:1px solid var(--line)}thead{display:table-header-group}tr{break-inside:avoid}.n{direction:ltr;text-align:right;font-variant-numeric:tabular-nums}tfoot{display:table-row-group;font-weight:700}.signs{display:flex;justify-content:space-around;margin-top:28px;break-inside:avoid;text-align:center}.signs p{margin-top:34px}h2{font:700 14px var(--font-display);margin:18px 0 6px}.kv{font-size:13px}.kv th{width:180px}ol,p{font-size:13px;margin:0}</style>
+  <header>${logo}<div style="flex:1">${head.map((h) => `<div>${esc(h)}</div>`).join("")}<h1>${esc(title)}</h1><div>${esc(bidi(sub))}</div></div><div>${bidi("تاريخ الإصدار: " + new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Damascus" }).format(new Date()))}<br>أصدره: ${esc(by)}${extra}</div></header>${bidi(body)}</html>`;
+}
+const html = (r: Report, rows: any[], sub: string, by: string, head: string[], signs: { title: string; name: string }[]) => sheet(r.title, sub, by, head, `<table><thead><tr>${r.cols.map((c) => `<th>${c.t}</th>`).join("")}</tr></thead><tbody>${rows.map((x) => `<tr>${r.cols.map((c) => `<td${["money", "date", "month", "num"].includes(c.f ?? "") ? ' class="n"' : ""}>${esc(show(c, x[c.k]))}</td>`).join("")}</tr>`).join("")}</tbody>
+  <tfoot>${totals(r, rows).map((t) => `<tr>${r.cols.map((c, i) => `<td${c.f === "money" ? ' class="n"' : ""}>${c.f === "money" ? money(t.sums[c.k]) : i === 0 ? "المجموع — " + esc(t.cur) : ""}</td>`).join("")}</tr>`).join("")}</tfoot></table>${signs.length ? `<section class="signs">${signs.map((s) => `<div><b>${esc(s.title)}</b><p>${esc(s.name) || "................................"}</p></div>`).join("")}</section>` : ""}`, `<br>عدد السجلات: ${rows.length}`);
+const LETTERHEAD = ["الجمهورية العربية السورية", "نقابة المحامين"];
+export async function sendPdf(q: Q, reply: any, name: string, make: (head: string[]) => string, landscape: boolean) {
+  const [h] = await q("SELECT value FROM settings WHERE key='report_letterhead'"), buf = await pdf(make(h?.value ?? LETTERHEAD), landscape);
+  reply.header("content-type", "application/pdf").header("cache-control", "private, no-store").header("content-disposition", `attachment; filename*=UTF-8''${encodeURIComponent(name)}.pdf`);
+  return reply.send(buf);
 }
 async function xlsx(r: Report, rows: any[], sub: string) {
   const wb = new ExcelJS.Workbook(), ws = wb.addWorksheet(r.title.slice(0, 31), { views: [{ rightToLeft: true, state: "frozen", ySplit: 3 }] });
@@ -106,7 +118,7 @@ export async function reports(app: FastifyInstance) {
     const sub = [b && `الفرع: ${b.name}`, l && `${l.full_name} (${l.bar_number})`, f.month && `الشهر: ${String(f.month).slice(0, 7)}`, f.from && `من ${f.from}`, f.to && `إلى ${f.to}`, f.list && `القائمة: ${(await q("SELECT number FROM pay_lists WHERE id=$1::bigint", [f.list]))[0]?.number}`].filter(Boolean).join(" · ") || "جميع السجلات المتاحة";
     if (f.format !== "pdf" && f.format !== "xlsx") return { title: r.title, sub, cols: r.cols, rows: rows.slice(0, 500), total: rows.length, totals: totals(r, rows) };
     const cfg = Object.fromEntries((await q("SELECT key, value FROM settings WHERE key LIKE 'report_%'")).map((s) => [s.key, s.value]));
-    const buf = f.format === "pdf" ? await pdf(html(r, rows, sub, u.role === "lawyer" ? "بوابة المحامي" : u.full_name, cfg.report_letterhead ?? ["الجمهورية العربية السورية", "نقابة المحامين"], u.role === "lawyer" ? [] : cfg.report_signatures ?? [])) : await xlsx(r, rows, sub);
+    const buf = f.format === "pdf" ? await pdf(html(r, rows, sub, u.role === "lawyer" ? "بوابة المحامي" : u.full_name, cfg.report_letterhead ?? LETTERHEAD, u.role === "lawyer" ? [] : cfg.report_signatures ?? [])) : await xlsx(r, rows, sub);
     reply.header("content-type", f.format === "pdf" ? "application/pdf" : "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet").header("cache-control", "private, no-store")
       .header("content-disposition", `${f.inline ? "inline" : "attachment"}; filename*=UTF-8''${encodeURIComponent(r.title)}.${f.format}`);
     return reply.send(buf);

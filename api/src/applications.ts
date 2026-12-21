@@ -3,7 +3,10 @@ import { z } from "zod";
 import { bad, HttpError, notFound, type Q } from "./db.ts";
 import { requestDocs } from "./files.ts";
 import { can, must, notify, paging, route, Where, zDate, zId, zOpt, zOptDate, zText, type User } from "./http.ts";
-import { amountsFrom, computeCase, loadValues, type Basis } from "./calc.ts";
+import { ageAt, amountsFrom, computeCase, loadValues, type Basis } from "./calc.ts";
+import { legalChecks } from "./legal.ts";
+import { today } from "./payroll.ts";
+import { esc, sendPdf, sheet } from "./reports.ts";
 import { APP_STATUS, HOLDER } from "./labels.ts";
 import type { Permission } from "./permissions.ts";
 
@@ -26,7 +29,7 @@ const zAction = z.object({
     exclusions: z.array(z.object({ from: zDate, to: zDate, reason: zText(200) })).max(30).default([]),
     review_date: zOptDate, appeal_waived: z.boolean().default(false), medical_date: zOptDate, occupational: z.boolean().default(false),
   }).nullish(),
-  decision_number: zOpt(60), decision_date: zOptDate, entitlement_start: zOptDate,
+  decision_number: zOpt(60), decision_date: zOptDate, entitlement_start: zOptDate, due_on: zOptDate,
 });
 
 export const missingDocs = (q: Q, lawyerId: number, accepted: boolean) => q<{ id: number; name: string }>(
@@ -40,7 +43,7 @@ async function calculate(q: Q, a: any, b: z.infer<typeof zAction>) {
     service: { mode: "dates", start: c.service_start, end: c.service_end, masterDate: c.master_date, stillTrainee: c.still_trainee, exclusions: c.exclusions } }, await loadValues(q));
   const amount = Number(R.baseStart.amount); if (!(amount > 0)) bad("ناتج الاحتساب صفر؛ راجع المدد المدخلة");
   return { years: R.years.years, amount, currency: R.currency, start: R.startDate,
-    details: { input: c, label: R.label, net: R.service.net, service_steps: R.service.steps, years_text: R.years.text, category: R.baseStart.category, steps: R.baseStart.steps, basis: R.basis, warnings: R.warnings, full_value: R.Pstart, suggested_start: R.startDate } };
+    details: { input: c, label: R.label, net: R.service.net, service_steps: R.service.steps, years_text: R.years.text, category: R.baseStart.category, steps: R.baseStart.steps, basis: R.basis, legal: legalChecks(c.type, R.service.net, ageAt(l.birth_date, c.service_end)), warnings: R.warnings, full_value: R.Pstart, suggested_start: R.startDate } };
 }
 
 async function act(q: Q, u: User, id: number, b: z.infer<typeof zAction>) {
@@ -60,7 +63,10 @@ async function act(q: Q, u: User, id: number, b: z.infer<typeof zAction>) {
   }
   if (b.action === "return") {
     if (!note) bad("اذكر النواقص المطلوبة");
-    await requestDocs(q, u, a.lawyer_id, b.types, note, id, null);
+    const week = new Date(Date.parse(today() + "T00:00:00Z") + 7 * 864e5).toISOString().slice(0, 10);
+    if (b.due_on && b.due_on < week) bad("مهلة الاستكمال لا تقل عن أسبوع (المادة 37 من القانون 31 لعام 2010)");
+    await requestDocs(q, u, a.lawyer_id, b.types, note, id, null, null, b.due_on ?? null);
+    if (b.due_on) note += ` — المهلة حتى ${b.due_on}`;
     await q("INSERT INTO messages(lawyer_id,application_id,from_side,kind,body,sender_id) VALUES ($1,$2,'central','completion_request',$3,$4)", [a.lawyer_id, id, note, u.id]);
     await tell(["lawyer", "branch"], "app_returned", "الطلب يحتاج إلى استكمال وثائق", note!);
   }
@@ -131,8 +137,19 @@ export async function applications(app: FastifyInstance) {
       timeline: await q("SELECT e.*, u.full_name actor FROM application_events e LEFT JOIN users u ON u.id=e.actor_id WHERE application_id=$1 ORDER BY e.id", [id]),
       documents: await q("SELECT d.id, t.name type, d.file_name, d.status, d.review_note, d.uploaded_at, d.size FROM documents d JOIN document_types t ON t.id=d.type_id WHERE d.lawyer_id=$1 ORDER BY d.id DESC", [a.lawyer_id]),
       missing: await missingDocs(q, a.lawyer_id, false),
-      requests: await q("SELECT r.id, t.name type, r.note, r.requested_at FROM document_requests r JOIN document_types t ON t.id=r.type_id WHERE r.lawyer_id=$1 AND r.fulfilled_at IS NULL", [a.lawyer_id]),
+      requests: await q("SELECT r.id, t.name type, r.note, r.requested_at, r.due_on FROM document_requests r JOIN document_types t ON t.id=r.type_id WHERE r.lawyer_id=$1 AND r.fulfilled_at IS NULL", [a.lawyer_id]),
     };
   });
   route(app, "POST", "/applications/:id/act", "staff", ({ q, u, id, body }) => act(q, u, id, body).then(() => ({ ok: true })), zAction);
+  // إيصال تقديم الطلب: موضوعه وتاريخه والوثائق المبرزة (المادة 37)
+  const receipt = async (q: Q, id: number, by: string, reply: any) => {
+    const [a] = await q("SELECT a.*, l.full_name, l.bar_number, l.address, b.name branch FROM applications a JOIN lawyers l ON l.id=a.lawyer_id JOIN branches b ON b.id=l.branch_id WHERE a.id=$1", [id]); if (!a) return notFound();
+    const docs = await q("SELECT t.name, d.uploaded_at::date::text at FROM documents d JOIN document_types t ON t.id=d.type_id WHERE d.lawyer_id=$1 AND d.heir_id IS NULL AND d.lawyer_visible AND d.status <> 'rejected' ORDER BY d.id", [a.lawyer_id]);
+    const need = [...(await q("SELECT t.name, r.due_on::text due FROM document_requests r JOIN document_types t ON t.id=r.type_id WHERE r.application_id=$1 AND r.fulfilled_at IS NULL ORDER BY r.id", [id]))]; for (const m of await missingDocs(q, a.lawyer_id, false)) if (!need.some((x) => x.name === m.name)) need.push({ name: m.name, due: null });
+    const row = (k: string, v: any) => `<tr><th>${k}</th><td>${esc(v || "—")}</td></tr>`, list = (x: string[], none: string) => x.length ? `<ol>${x.map((v) => `<li>${esc(v)}</li>`).join("")}</ol>` : `<p>${none}</p>`;
+    return sendPdf(q, reply, "إيصال تقديم طلب " + a.number, (head) => sheet("إيصال تقديم طلب", `رقم الطلب ${a.number}`, by, head, `<table class="kv">${row("موضوع الطلب", "الإحالة على التقاعد")}${row("مقدّم الطلب", a.full_name)}${row("الرقم النقابي", a.bar_number)}${row("الفرع", a.branch)}${row("محل الإقامة", a.address)}${row("تاريخ تقديم الطلب", a.submitted_on)}</table>
+      <h2>الوثائق المبرزة</h2>${list(docs.map((d) => `${d.name} — ${d.at}`), "لم تُرفق وثائق بعد.")}<h2>النواقص</h2>${list(need.map((d) => d.name + (d.due ? ` — المهلة حتى ${d.due}` : "")), "لا نواقص.")}<section class="signs"><div><b>مقدّم الطلب</b><p>................................</p></div><div><b>رئيس الفرع أو من ينوب عنه</b><p>................................</p></div></section>`), false);
+  };
+  route(app, "GET", "/applications/:id/receipt", "staff", ({ q, u, id, reply }) => receipt(q, id, u.full_name, reply));
+  route(app, "GET", "/portal/receipt", "lawyer", async ({ q, u, reply }) => { const [a] = await q("SELECT id FROM applications WHERE lawyer_id=$1 ORDER BY id DESC LIMIT 1", [u.lawyer_id]); return a ? receipt(q, a.id, "بوابة المحامي", reply) : notFound(); });
 }

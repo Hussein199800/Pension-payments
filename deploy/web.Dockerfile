@@ -3,6 +3,8 @@ WORKDIR /app/web
 COPY web/package.json web/package-lock.json ./
 RUN npm ci
 COPY design /app/design
+COPY api/engine/calc.cjs /app/api/engine/calc.cjs
+COPY api/src/legal.ts /app/api/src/legal.ts
 COPY web ./
 RUN npm run build
 FROM caddy:2

@@ -5,6 +5,7 @@ import rateLimit from "@fastify/rate-limit";
 import Fastify from "fastify";
 import { ZodError } from "zod";
 import { admin } from "./admin.ts";
+import { aids } from "./aids.ts";
 import { applications } from "./applications.ts";
 import { auth } from "./auth.ts";
 import { config } from "./config.ts";
@@ -35,7 +36,7 @@ export async function build(logger = true) {
   app.addHook("onSend", async (_, r) => { if (!r.getHeader("cache-control")) r.header("cache-control", "no-store"); });
   await app.register(async (api) => {
     await auth(api);
-    for (const m of [admin, lawyers, applications, files, payroll, heirs, reports, importer]) await m(api);
+    for (const m of [admin, lawyers, applications, files, payroll, heirs, aids, reports, importer]) await m(api);
     api.get("/health", async () => { await pool.query("SELECT 1"); return { ok: true }; });
   }, { prefix: "/api" });
   return app;

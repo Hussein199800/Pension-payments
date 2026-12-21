@@ -13,7 +13,7 @@ export type HeirBasis = { type: "heirs"; base: Basis; shares: Shares; idx: numbe
 export const loadValues = async (q: Q): Promise<Value[]> =>
   (await q(`SELECT DISTINCT ON (effective_from) id, effective_from "from", full_value::float8 AS value, currency, decision_ref ref FROM pension_values ORDER BY effective_from, id DESC`)) as Value[];
 
-const at = (values: Value[], date: string) => values.filter((v) => v.from <= date).at(-1) ?? bad(`لا توجد قيمة معتمدة للمعاش الكامل سارية بتاريخ ${date}. أضفها من الإعدادات`);
+const at = (values: Value[], date: string, what = "للمعاش الكامل") => values.filter((v) => v.from <= date).at(-1) ?? bad(`لا توجد قيمة معتمدة ${what} سارية بتاريخ ${date}. أضفها من الإعدادات`);
 export const amountFor = (b: Basis | HeirBasis, full: number): number => b.type === "heirs" ? C.distribute(amountFor(b.base, full), b.shares).perHeir[b.idx] : (b.type === "ordinary" ? C.ordinaryPension(full, b.years) : C.bracketPension(full, b.net, !!b.occupational, "الحالة الصحية")).amount;
 
 export function amountsFrom(values: Value[], b: Basis | HeirBasis, start: string) {
@@ -34,11 +34,35 @@ const heirCase = (h: any) => ({ name: h.full_name, relation: h.relation, birth: 
 /** أهلية وارث من بدء معاش الورثة: آخر يوم استحقاق كما يحدده المحرّك (نهاية السنة التي فقد فيها أهليته). */
 export function heirTerm(h: any, start: string) {
   const [x] = C.pensionShares([heirCase(h)], start, undefined, Number(start.slice(0, 4)) + 100).list;
-  return { eligible: x.eligible as boolean, reason: x.reason as string, end_on: x.stopFrom ? prevDay(x.stopFrom) : null, end_reason: x.stopFrom ? (x.stopReason as string) : null };
+  const end = x.stopFrom ? prevDay(x.stopFrom) : null;
+  // وفاة الوارث تُسقط حصته يومها (المادة 34)، ولا تنتظر أول السنة التالية
+  if (x.eligible && h.stop_reason === "died" && (!end || h.stop_on < end)) return { eligible: true, reason: x.reason as string, end_on: h.stop_on as string, end_reason: "وفاة الوارث" };
+  return { eligible: x.eligible as boolean, reason: x.reason as string, end_on: end, end_reason: end ? (x.stopReason as string) : null };
 }
 /** توزيع معاش المورث على ورثته في اليوم التالي للوفاة. */
 export function heirCaseOf(base: Basis, heirs: any[], diedOn: string, values: Value[]) {
   const start = nextDay(diedOn), v = at(values, start), monthly = amountFor(base, v.value), S = C.pensionShares(heirs.map(heirCase), start), D = C.distribute(monthly, S);
   const shares: Shares = { totalShares: S.totalShares, treasury: S.treasury, groups: S.groups.map((g: any) => ({ key: g.key, label: g.label, shares: g.shares, members: g.members.map((m: any) => ({ idx: m.idx })) })) };
   return { start, currency: v.currency, full_value: v.value, monthly, unit: D.unit as number, treasury: D.treasury as number, shares, rows: heirs.map((h, i) => ({ heir_id: h.id as number, name: h.full_name as string, relation: h.relation as string, amount: (D.perHeir[i] ?? 0) as number, share: S.groups.find((g: any) => g.members.some((m: any) => m.idx === i))?.shares ?? 0, ...heirTerm(h, start) })) };
+}
+
+// ===== معونة التقاعد والوفاة =====
+export const loadAidValues = async (q: Q): Promise<Value[]> =>
+  (await q(`SELECT DISTINCT ON (effective_from) id, effective_from "from", full_value::float8 AS value, currency, decision_ref ref FROM aid_values ORDER BY effective_from, id DESC`)) as Value[];
+export const ageAt = (birth: string | null, on: string): number | null => C.ageAt(birth, on);
+export function netOf(s: { service_start: string; service_end: string; master_date?: string | null; still_trainee?: boolean; exclusions?: any[] }) {
+  const r = C.computeService({ mode: "dates", start: s.service_start, end: s.service_end, masterDate: s.master_date, stillTrainee: s.still_trainee, exclusions: s.exclusions ?? [] });
+  return r.error ? bad(r.error) : { net: r.net as Basis["net"], steps: r.steps as string[], warnings: r.warnings as string[] };
+}
+type AidIn = { joinDate: string; birthDate: string | null; registrationDecisionDate?: string | null; reRegistration?: boolean; priorPracticeYears?: number };
+export function retirementAid(c: AidIn & { type: string; retirementDate: string }, net: Basis["net"], values: Value[]) {
+  const v = at(values, c.retirementDate, "للمعونة"), r = C.retirementAid({ ...c, requestedHalfAid: true }, { net }, C.settingsWith({ aidTable: values }));
+  return { amount: r.amount as number, steps: r.steps as string[], full_value: v.value, currency: v.currency, post: r.regime === "post" };
+}
+/** المستفيدون يعودون بمواقعهم في القائمة: يُوسم كل اسم برقمه بعلامة غير مرئية ثم تُزال من الشرح. */
+export function deathAid(c: AidIn & { deathDate: string; status: "retired" | "inService"; originalType: string; receivedHalf: boolean }, net: Basis["net"], list: { name: string; relation: string; designated: boolean }[], values: Value[]) {
+  const v = at(values, c.deathDate, "للمعونة"), mark = /\u2063(\d+)\u2063/g;
+  const r = C.deathAid({ ...c, receivedHalfAid: c.receivedHalf, receivedHalfRetirementAid: c.receivedHalf, heirs: list.map((h, i) => ({ ...h, name: `${h.name}\u2063${i}\u2063` })) }, { net }, C.settingsWith({ aidTable: values }));
+  return { amount: r.amount as number, steps: (r.steps as string[]).map((s) => s.replace(mark, "")), full_value: v.value, currency: v.currency,
+    payees: (r.distribution as any[]).flatMap((g) => g.names.map((n: string) => ({ idx: Number([...n.matchAll(mark)][0][1]), amount: g.each as number }))) };
 }
