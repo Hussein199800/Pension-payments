@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react"; import logo from "../../../design/logo.svg"; import { download, go, useGet, useRoute } from "../api"; import { TopActions } from "../main";
+import { useEffect, useState } from "react"; import logo from "../../../design/icon.svg"; import { download, go, useGet, useRoute } from "../api"; import { TopActions } from "../main";
 import { AppTrack, Badge, D, DL, DOC, Head, Icon, M, monthName, Panel, PayTrack, run, State, Table, Timeline, todayISO, txt, useApp } from "../ui"; import { Account, Notifications } from "./common"; import { SuspensionLog } from "./lawyers"; import { PaymentModal } from "./payroll";
 const NAV = [["/", "الرئيسية", "home"], ["/track", "طلبي", "route"], ["/salary", "رواتبي", "cash"], ["/documents", "وثائقي", "file"], ["/account", "حسابي", "users"]];
 /** جملة واحدة تجيب عن سؤال المحامي: أين راتبي؟ */

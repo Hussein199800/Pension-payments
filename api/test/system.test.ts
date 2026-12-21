@@ -98,7 +98,7 @@ test("سجل التدقيق كامل ومحمي، والحسابات الحسا�
   const a = await ok(admin("GET", "/audit?table=payments")); assert.ok(a.total >= 5); assert.ok(a.rows[0].actor); assert.equal((await sup.query("SELECT count(*)::int n FROM audit_log WHERE coalesce(after::text,'') ~ 'password_hash|national_id'")).rows[0].n, 0); await ok(calc("GET", "/audit"), 403);
 });
 test("التقارير: كل تقرير يعمل بكل صيغة ويلتزم بالعزل", async () => {
-  await ok(admin("POST", "/settings", { late_application_days: 30, report_signatures: [{ title: "أمين الخزانة", name: "" }] }));
+  await ok(admin("POST", "/settings", { late_application_days: 30, report_signatures: [{ title: "الخازن", name: "" }] }));
   for (const r of await ok(admin("GET", "/reports"))) for (const c of [admin, b2]) if (!(r.key === "history" && c === b2)) await ok(c("GET", `/reports/${r.key}?lawyer=${lawyer}`));
   await ok(b2("GET", `/reports/history?lawyer=${lawyer}`), 404); assert.equal((await ok(b2("GET", "/reports/payroll"))).total, 0); assert.equal((await ok(admin("GET", "/reports/payroll?month=2026-03-01"))).totals[0].sums.amount, 2893); await ok(admin("GET", "/reports/liabilities?branch=1"));
   const x = await admin("GET", "/reports/payroll?format=xlsx"), wb = new ExcelJS.Workbook(); await wb.xlsx.load(x.raw as any); assert.equal(wb.worksheets[0].rowCount, 7);

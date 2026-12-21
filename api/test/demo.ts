@@ -10,7 +10,7 @@ const admin = await login("admin"), calc = await login("calc"), off = await logi
 const T: number[] = []; for (const [name, required_for_application] of [["طلب التقاعد", true], ["صورة الهوية", true], ["بيان خدمة", true], ["الوثيقة السنوية", false]]) T.push((await ok(admin, "POST", "/document-types", { name, required_for_application })).id);
 const S: number[] = []; for (const [name, default_steps] of [["عدم تقديم الوثيقة السنوية", "تقديم الوثيقة السنوية إلى الفرع"], ["بيانات غير مطابقة", "مراجعة الفرع لتصحيح البيانات"]]) S.push((await ok(admin, "POST", "/suspension-reasons", { name, default_steps })).id);
 for (const [d, v] of [["2015-01-01", 4000], ["2026-07-01", 16000]]) await ok(admin, "POST", "/pension-values", { effective_from: d, full_value: v, currency: "ل.س", decision_ref: "قيمة عرض تجريبية" });
-await ok(admin, "POST", "/settings", { late_application_days: 14, report_signatures: [{ title: "أمين الخزانة", name: "" }, { title: "النقيب", name: "" }] });
+await ok(admin, "POST", "/settings", { late_application_days: 14, report_signatures: [{ title: "الخازن", name: "" }, { title: "النقيب", name: "" }] });
 const up = async (c: Client, l: number, t: number) => (await ok(c, "POST", `/lawyers/${l}/documents`, ...form({ type_id: String(t) }, PDF, "وثيقة-تجريبية.pdf"))).id;
 const now = new Date(), Y = now.getFullYear(), iso = (d: Date) => d.toISOString().slice(0, 10), ago = (n: number) => iso(new Date(+now - n * 864e5));
 let n = 0; const L: { id: number; b: number; pension?: number }[] = [];
