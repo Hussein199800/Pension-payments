@@ -1,0 +1,146 @@
+import type { FastifyInstance } from "fastify";
+import { z } from "zod";
+import { bad, HttpError, notFound, type Q } from "./db.ts";
+import { requestDocs } from "./files.ts";
+import { notify, paging, route, Where, zDate, zId, zIds, zMoney, zMonth, zOpt, zText } from "./http.ts";
+
+const event = (q: Q, ids: number[], actor: number, from: string | null, to: string, note: string | null) =>
+  q("INSERT INTO payment_events(payment_id,actor_id,from_status,to_status,note) SELECT unnest($1::bigint[]),$2,$3,$4,$5", [ids, actor, from, to, note]);
+const today = () => new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Damascus" }).format(new Date());
+const ym = (m: string) => m.slice(0, 7);
+
+/** ينقل مجموعة رواتب بين حالتين؛ يفشل كلياً إذا كان أحدها ليس في الحالة المتوقعة. */
+async function lockAll(q: Q, ids: number[], status: string, what: string) {
+  const uniq = [...new Set(ids)];
+  const rows = await q("SELECT p.*, l.branch_id FROM payments p JOIN lawyers l ON l.id=p.lawyer_id WHERE p.id = ANY($1::bigint[]) ORDER BY p.id FOR UPDATE OF p", [uniq]);
+  if (rows.length !== uniq.length) notFound();
+  if (rows.some((r) => r.status !== status)) throw new HttpError(409, `بعض الرواتب المختارة ليست في حالة «${what}»؛ حدّث الصفحة وأعد المحاولة`);
+  return rows;
+}
+
+/** ينشئ رواتب الشهر الناقصة فقط، فيمكن تكراره بأمان بعد إضافة متقاعدين جدد. */
+async function fill(q: Q, month: string, actor: number) {
+  const rows = await q(`INSERT INTO payments(pension_id,lawyer_id,month,amount,currency,status)
+    SELECT p.id, p.lawyer_id, $1::date,
+      -- الشهر الأول الجزئي: الراتب × الأيام المتبقية ÷ 30 مع إهمال الكسر (prorate في محرّك الحساب)
+      CASE WHEN p.start_on > $1::date THEN greatest(1, least(a.amount, floor(a.amount * (($1::date + interval '1 month')::date - p.start_on) / 30))) ELSE a.amount END, a.currency, CASE WHEN p.status='suspended' THEN 'suspended' ELSE 'due' END
+    FROM pensions p JOIN LATERAL (SELECT amount, currency FROM pension_amounts x WHERE x.pension_id=p.id AND x.effective_from <= greatest($1::date, p.start_on) ORDER BY effective_from DESC, id DESC LIMIT 1) a ON true
+    WHERE p.status <> 'cancelled' AND p.start_on < ($1::date + interval '1 month')
+    ON CONFLICT (pension_id, month) DO NOTHING RETURNING id, status`, [month]);
+  for (const st of ["due", "suspended"]) { const ids = rows.filter((r) => r.status === st).map((r) => r.id); if (ids.length) await event(q, ids, actor, null, st, "إنشاء راتب الشهر"); }
+  return rows.length;
+}
+
+export async function payroll(app: FastifyInstance) {
+  route(app, "GET", "/payroll/periods", "staff", ({ q }) => q(`SELECT pp.month, pp.pay_by, p.currency, count(p.id)::int n, coalesce(sum(p.amount),0) total,
+      count(*) FILTER (WHERE p.status='paid')::int paid, coalesce(sum(p.amount) FILTER (WHERE p.status='paid'),0) paid_total
+      FROM pay_periods pp LEFT JOIN payments p USING (month) GROUP BY pp.month, pp.pay_by, p.currency ORDER BY pp.month DESC LIMIT 120`));
+  route(app, "POST", "/payroll/periods", "payroll.approve", async ({ q, u, body }) => {
+    await q("INSERT INTO pay_periods(month,pay_by,opened_by) VALUES ($1,$2,$3)", [body.month, body.pay_by, u.id]);
+    return { created: await fill(q, body.month, u.id) };
+  }, z.object({ month: zMonth, pay_by: zDate }));
+  route(app, "POST", "/payroll/fill", "payroll.approve", async ({ q, u, body }) => {
+    if (!(await q("SELECT 1 FROM pay_periods WHERE month=$1", [body.month])).length) notFound();
+    return { created: await fill(q, body.month, u.id) };
+  }, z.object({ month: zMonth }));
+  route(app, "GET", "/payroll/payments", "staff", async ({ q, query }) => {
+    const w = new Where();
+    for (const word of String(query.q ?? "").trim().split(/\s+/).filter(Boolean).slice(0, 6)) w.add("(ar_norm(l.full_name) LIKE '%'||ar_norm(?)||'%' OR l.bar_number LIKE '%'||ar_norm(?)||'%')", word.replace(/[%_\\]/g, "\\$&"));
+    w.add("p.month = ?::date", query.month).add("l.branch_id = ?::int", query.branch).add("p.display_status = ?", query.status).add("p.status = ?", query.stage).add("p.list_id = ?::bigint", query.list);
+    const pg = paging(query), from = "FROM payments_v p JOIN lawyers l ON l.id=p.lawyer_id JOIN branches b ON b.id=l.branch_id LEFT JOIN pay_lists pl ON pl.id=p.list_id";
+    const [{ n, ids }] = await q(`SELECT count(*)::int n${query.ids ? ", coalesce(json_agg(p.id),'[]') ids" : ""} ${from} ${w.sql}`, w.args);
+    if (query.ids) return { ids };
+    return { total: n, page: pg.page, size: pg.size, sums: await q(`SELECT p.currency, sum(p.amount) total ${from} ${w.sql} GROUP BY 1`, w.args),
+      rows: await q(`SELECT p.*, l.full_name, l.bar_number, b.name branch, pl.number list_number ${from} ${w.sql} ORDER BY l.full_name, p.id ${pg.sql}`, w.args) };
+  });
+  route(app, "POST", "/payroll/approve", "payroll.approve", async ({ q, u, body }) => {
+    const rows = await lockAll(q, body.ids, "due", "مستحق"), ids = rows.map((r) => r.id);
+    await q("UPDATE payments SET status='approved', approved_by=$2, approved_at=now() WHERE id=ANY($1::bigint[])", [ids, u.id]);
+    await event(q, ids, u.id, "due", "approved", null);
+    for (const r of rows) await notify(q, r.lawyer_id, ["lawyer"], "payment_approved", `اعتُمد راتب ${ym(r.month)}`, "الراتب معتمد للصرف، ولم يُصرف بعد.", "/portal");
+    return { count: ids.length };
+  }, z.object({ ids: zIds }));
+  route(app, "GET", "/payroll/lists", "staff", ({ q, query }) => { const w = new Where().add("pl.month = ?::date", query.month);
+    return q(`SELECT pl.*, b.name branch, u.full_name created_by_name, p.currency, count(p.id)::int n, sum(p.amount) total, count(*) FILTER (WHERE p.status='paid')::int paid, count(*) FILTER (WHERE p.status='listed')::int waiting
+      FROM pay_lists pl JOIN payments p ON p.list_id=pl.id LEFT JOIN branches b ON b.id=pl.branch_id JOIN users u ON u.id=pl.created_by ${w.sql} GROUP BY pl.id, b.name, u.full_name, p.currency ORDER BY pl.id DESC LIMIT 300`, w.args); });
+  route(app, "POST", "/payroll/lists", "payroll.list", async ({ q, u, body }) => {
+    const rows = await lockAll(q, body.ids, "approved", "معتمد للصرف"), ids = rows.map((r) => r.id);
+    if (rows.some((r) => r.month !== rows[0].month)) bad("قائمة الصرف يجب أن تخص شهراً واحداً");
+    if (rows.some((r) => r.currency !== rows[0].currency)) bad("لا يمكن جمع عملتين في قائمة صرف واحدة");
+    const branch = rows.every((r) => r.branch_id === rows[0].branch_id) ? rows[0].branch_id : null;
+    const [l] = await q("INSERT INTO pay_lists(month,branch_id,financial_ref,notes,created_by) VALUES ($1,$2,$3,$4,$5) RETURNING id, number", [rows[0].month, branch, body.financial_ref ?? null, body.notes ?? null, u.id]);
+    await q("UPDATE payments SET status='listed', list_id=$2, listed_at=now() WHERE id=ANY($1::bigint[])", [ids, l.id]);
+    await event(q, ids, u.id, "approved", "listed", l.number);
+    for (const r of rows) await notify(q, r.lawyer_id, ["lawyer"], "payment_listed", `أُدرج راتب ${ym(r.month)} في قائمة الصرف`, `رقم القائمة ${l.number}. سيصلك إشعار عند تأكيد الصرف الفعلي.`, "/portal");
+    return l;
+  }, z.object({ ids: zIds, financial_ref: zOpt(80), notes: zOpt() }));
+  // الموضع الوحيد في النظام الذي يجعل الراتب «مصروفاً»
+  route(app, "POST", "/payroll/confirm", "payroll.confirm", async ({ q, u, body }) => {
+    if (body.paid_on > today()) bad("تاريخ الصرف لا يمكن أن يكون في المستقبل");
+    const rows = await lockAll(q, body.ids, "listed", "مدرج في قائمة الصرف"), ids = rows.map((r) => r.id);
+    const [{ d }] = await q("SELECT max((listed_at AT TIME ZONE 'Asia/Damascus')::date) d FROM payments WHERE id=ANY($1::bigint[])", [ids]);
+    if (body.paid_on < d) bad(`تاريخ الصرف يسبق تاريخ الإدراج في القائمة (${d})`);
+    await q("UPDATE payments SET status='paid', paid_on=$2, paid_ref=$3, paid_by=$4, paid_recorded_at=now(), notes=coalesce($5,notes) WHERE id=ANY($1::bigint[])", [ids, body.paid_on, body.paid_ref, u.id, body.notes ?? null]);
+    await event(q, ids, u.id, "listed", "paid", `تاريخ الصرف ${body.paid_on} — المرجع ${body.paid_ref}`);
+    for (const r of rows) await notify(q, r.lawyer_id, ["lawyer"], "payment_paid", `صُرف راتب ${ym(r.month)}`, `تم الصرف بتاريخ ${body.paid_on}. المرجع: ${body.paid_ref}.`, "/portal");
+    return { count: ids.length };
+  }, z.object({ ids: zIds, paid_on: zDate, paid_ref: zText(80), notes: zOpt() }));
+  route(app, "GET", "/payroll/payments/:id/events", "staff", ({ q, id }) => q("SELECT e.*, u.full_name actor FROM payment_events e LEFT JOIN users u ON u.id=e.actor_id WHERE payment_id=$1 ORDER BY e.id", [id]));
+
+  // ===== الراتب التقاعدي: التعديل والإيقاف وإعادة التفعيل والإلغاء =====
+  const pension = async (q: Q, id: number) => (await q("SELECT * FROM pensions WHERE id=$1 FOR UPDATE", [id]))[0] ?? notFound();
+  route(app, "POST", "/pensions/:id/amounts", "pensions.adjust", async ({ q, u, id, body }) => {
+    const p = await pension(q, id); if (p.status === "cancelled") bad("الراتب ملغى");
+    if (body.effective_from < p.start_on) bad("تاريخ النفاذ يسبق بدء الاستحقاق");
+    const [cur] = await q("SELECT currency FROM pension_amounts WHERE pension_id=$1 ORDER BY effective_from DESC, id DESC LIMIT 1", [id]);
+    await q("INSERT INTO pension_amounts(pension_id,amount,currency,effective_from,reason,decision_ref,created_by) VALUES ($1,$2,$3,$4,$5,$6,$7)", [id, body.amount, body.currency ?? cur.currency, body.effective_from, body.reason, body.decision_ref, u.id]);
+    await notify(q, p.lawyer_id, ["lawyer", "branch"], "amount_changed", "عُدّلت قيمة الراتب", `${body.reason} — نافذ من ${body.effective_from}.`, `/lawyers/${p.lawyer_id}`);
+    const [{ n }] = await q("SELECT count(*)::int n FROM payments WHERE pension_id=$1 AND month >= $2", [id, body.effective_from]);
+    return { existing_months: n }; // الأشهر المنشأة سابقاً لا تتغير قيمتها
+  }, z.object({ amount: zMoney, currency: zOpt(20), effective_from: zDate, reason: zText(), decision_ref: zText(80) }));
+  route(app, "POST", "/pensions/:id/suspend", "pensions.suspend", async ({ q, u, id, body }) => {
+    const p = await pension(q, id); if (p.status !== "active") throw new HttpError(409, "الراتب ليس في حالة فعّالة");
+    if (body.suspended_on > today()) bad("تاريخ الإيقاف لا يمكن أن يكون في المستقبل");
+    if (body.suspended_on < p.start_on) bad("تاريخ الإيقاف يسبق بدء الاستحقاق");
+    const [s] = await q("INSERT INTO suspensions(pension_id,lawyer_id,reason_id,details,suspended_on,requested_by_party,reactivation_steps,executed_by) VALUES ($1,$2,$3,$4,$5,$6,$7,$8) RETURNING id",
+      [id, p.lawyer_id, body.reason_id, body.details ?? null, body.suspended_on, body.requested_by_party, body.reactivation_steps, u.id]);
+    await q("UPDATE pensions SET status='suspended' WHERE id=$1", [id]);
+    // تتوقف رواتب شهر الإيقاف وما بعده؛ وتبقى الأشهر الأسبق مستحقة
+    const rows = await q("SELECT id, status FROM payments WHERE pension_id=$1 AND month >= date_trunc('month',$2::date) AND status IN ('due','approved','listed') FOR UPDATE", [id, body.suspended_on]);
+    for (const r of rows) { await q("UPDATE payments SET status='suspended' WHERE id=$1", [r.id]); await event(q, [r.id], u.id, r.status, "suspended", "إيقاف الراتب"); }
+    await requestDocs(q, u, p.lawyer_id, body.types, body.reactivation_steps, null, s.id);
+    const [r] = await q("SELECT name FROM suspension_reasons WHERE id=$1", [body.reason_id]);
+    await notify(q, p.lawyer_id, ["lawyer", "branch"], "pension_suspended", "أُوقف الراتب التقاعدي", `السبب: ${r.name}. المطلوب: ${body.reactivation_steps}`, `/lawyers/${p.lawyer_id}?tab=suspensions`);
+    return s;
+  }, z.object({ reason_id: zId, details: zOpt(2000), suspended_on: zDate, requested_by_party: zText(150), reactivation_steps: zText(2000), types: z.array(zId).default([]) }));
+  route(app, "POST", "/pensions/:id/reactivate", "pensions.reactivate", async ({ q, u, id, body }) => {
+    const p = await pension(q, id); if (p.status !== "suspended") throw new HttpError(409, "الراتب ليس موقوفاً");
+    const [s] = await q("SELECT * FROM suspensions WHERE pension_id=$1 AND lifted_at IS NULL FOR UPDATE", [id]);
+    if (body.lifted_on > today() || body.lifted_on < s.suspended_on) bad("تاريخ إعادة التفعيل يجب أن يقع بين تاريخ الإيقاف واليوم");
+    const open = await q(`SELECT t.name FROM document_requests r JOIN document_types t ON t.id=r.type_id LEFT JOIN documents d ON d.id=r.fulfilled_by_document WHERE r.suspension_id=$1 AND (d.id IS NULL OR d.status <> 'accepted')
+      AND NOT EXISTS (SELECT 1 FROM documents x WHERE x.lawyer_id=r.lawyer_id AND x.type_id=r.type_id AND x.status='accepted' AND x.uploaded_at >= r.requested_at)`, [s.id]);
+    if (open.length) bad("وثائق الإيقاف لم تُستكمل أو لم تُقبل بعد: " + open.map((o) => o.name).join("، "));
+    await q("UPDATE suspensions SET lifted_on=$2, lift_note=$3, lifted_by=$4, lifted_at=now() WHERE id=$1", [s.id, body.lifted_on, body.note, u.id]);
+    await q("UPDATE pensions SET status='active' WHERE id=$1", [id]);
+    const rows = await q("UPDATE payments SET status='due', list_id=NULL, listed_at=NULL, approved_by=NULL, approved_at=NULL WHERE pension_id=$1 AND status='suspended' AND ($2 OR month >= date_trunc('month',$3::date)) RETURNING id", [id, body.release_arrears, body.lifted_on]);
+    if (rows.length) await event(q, rows.map((r) => r.id), u.id, "suspended", "due", body.release_arrears ? "إعادة تفعيل مع المتأخرات" : "إعادة تفعيل");
+    await notify(q, p.lawyer_id, ["lawyer", "branch"], "pension_reactivated", "أُعيد تفعيل الراتب", `اعتباراً من ${body.lifted_on}. ${body.release_arrears ? "أصبحت رواتب فترة الإيقاف مستحقة." : "تبقى رواتب أشهر الإيقاف السابقة موقوفة."}`, `/lawyers/${p.lawyer_id}`);
+    return { released: rows.length };
+  }, z.object({ lifted_on: zDate, note: zText(2000), release_arrears: z.boolean() }));
+  route(app, "POST", "/pensions/:id/cancel", "pensions.cancel", async ({ q, u, id, body }) => {
+    const p = await pension(q, id); if (p.status === "cancelled") throw new HttpError(409, "الراتب ملغى مسبقاً");
+    await q("UPDATE pensions SET status='cancelled', cancel_decision=$2, cancelled_at=now(), cancelled_by=$3 WHERE id=$1", [id, body.decision, u.id]);
+    const rows = await q("SELECT id, status FROM payments WHERE pension_id=$1 AND month >= $2 AND status NOT IN ('paid','cancelled') FOR UPDATE", [id, body.from_month]);
+    for (const r of rows) { await q("UPDATE payments SET status='cancelled', cancel_decision=$2 WHERE id=$1", [r.id, body.decision]); await event(q, [r.id], u.id, r.status, "cancelled", body.decision); }
+    await notify(q, p.lawyer_id, ["lawyer", "branch"], "pension_cancelled", "أُلغي الراتب التقاعدي بقرار", body.decision, `/lawyers/${p.lawyer_id}`);
+  }, z.object({ decision: zText(500), from_month: zMonth }));
+  route(app, "GET", "/suspensions", "staff", async ({ q, query }) => {
+    const w = new Where(); if (query.state !== "all") w.raw(query.state === "lifted" ? "s.lifted_at IS NOT NULL" : "s.lifted_at IS NULL");
+    w.add("l.branch_id = ?::int", query.branch).add("s.reason_id = ?::int", query.reason);
+    for (const word of String(query.q ?? "").trim().split(/\s+/).filter(Boolean).slice(0, 6)) w.add("(ar_norm(l.full_name) LIKE '%'||ar_norm(?)||'%' OR l.bar_number LIKE '%'||ar_norm(?)||'%')", word.replace(/[%_\\]/g, "\\$&"));
+    const pg = paging(query), from = "FROM suspensions s JOIN lawyers l ON l.id=s.lawyer_id JOIN branches b ON b.id=l.branch_id JOIN suspension_reasons r ON r.id=s.reason_id JOIN users u ON u.id=s.executed_by";
+    const [{ n }] = await q(`SELECT count(*)::int n ${from} ${w.sql}`, w.args);
+    return { total: n, page: pg.page, size: pg.size, rows: await q(`SELECT s.*, l.full_name, l.bar_number, b.name branch, r.name reason, u.full_name executed_by_name,
+      (SELECT count(*)::int FROM document_requests d WHERE d.suspension_id=s.id AND d.fulfilled_at IS NULL) open_docs ${from} ${w.sql} ORDER BY s.id DESC ${pg.sql}`, w.args) };
+  });
+}

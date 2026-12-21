@@ -1,0 +1,22 @@
+name: CI
+on: { push: { branches: [main] }, pull_request: {} }
+permissions: { contents: read }
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env: { POSTGRES_PASSWORD: test }
+        ports: ["5432:5432"]
+        options: --health-cmd pg_isready --health-interval 5s --health-retries 10
+    env: { TEST_ADMIN_URL: "postgres://postgres:test@localhost:5432/postgres", TEST_APP_PASSWORD: test, CHROMIUM_PATH: /usr/bin/google-chrome }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - run: psql "$TEST_ADMIN_URL" -c "CREATE ROLE sba_app LOGIN PASSWORD 'test'"
+      - run: npm ci && npm run typecheck && node engine/golden.test.cjs && npm test
+        working-directory: api
+      - run: npm ci && npm run build
+        working-directory: web

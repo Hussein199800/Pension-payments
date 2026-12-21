@@ -1,0 +1,31 @@
+# نسخة عرض ثابتة ببيانات تجريبية فقط. النظام الحقيقي يعمل على خادم النقابة (docs/DEPLOYMENT.md).
+name: Preview (GitHub Pages)
+on: { push: { branches: [main] }, workflow_dispatch: {}, schedule: [{ cron: "20 3 1,2 * *" }] }
+permissions: { contents: read, pages: write, id-token: write }
+concurrency: { group: pages, cancel-in-progress: true }
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment: { name: github-pages, url: "${{ steps.d.outputs.page_url }}" }
+    services:
+      postgres:
+        image: postgres:16
+        env: { POSTGRES_PASSWORD: test }
+        ports: ["5432:5432"]
+        options: --health-cmd pg_isready --health-interval 5s --health-retries 10
+    env: { TEST_ADMIN_URL: "postgres://postgres:test@localhost:5432/postgres", TEST_APP_PASSWORD: test }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - run: psql "$TEST_ADMIN_URL" -c "CREATE ROLE sba_app LOGIN PASSWORD 'test'"
+      - run: npm ci && npm run demo
+        working-directory: api
+      - run: npm ci && npm run build:preview && touch dist/.nojekyll
+        working-directory: web
+      - uses: actions/configure-pages@v5
+        with: { enablement: true }
+      - uses: actions/upload-pages-artifact@v3
+        with: { path: web/dist }
+      - id: d
+        uses: actions/deploy-pages@v4

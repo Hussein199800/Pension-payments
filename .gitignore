@@ -1,0 +1,10 @@
+node_modules
+web/dist
+dist
+.env
+storage/
+backups/
+*.log
+*.xlsx
+!api/test/fixtures/*.xlsx
+web/preview-public

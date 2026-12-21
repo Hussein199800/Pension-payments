@@ -1,0 +1,33 @@
+services:
+  db:
+    image: postgres:16-bookworm
+    restart: unless-stopped
+    environment: { POSTGRES_USER: sba_owner, POSTGRES_DB: sba, POSTGRES_PASSWORD: "${DB_OWNER_PASSWORD:?}", DB_APP_PASSWORD: "${DB_APP_PASSWORD:?}" }
+    volumes: [db:/var/lib/postgresql/data, ./deploy/init-db.sh:/docker-entrypoint-initdb.d/init-db.sh:ro]
+    healthcheck: { test: ["CMD", "pg_isready", "-U", "sba_owner", "-d", "sba"], interval: 5s, retries: 20 }
+  migrate:
+    build: { context: ., dockerfile: deploy/api.Dockerfile }
+    command: ["node", "--import", "tsx", "src/migrate.ts"]
+    environment: { MIGRATE_DATABASE_URL: "postgres://sba_owner:${DB_OWNER_PASSWORD}@db/sba" }
+    depends_on: { db: { condition: service_healthy } }
+  api:
+    build: { context: ., dockerfile: deploy/api.Dockerfile }
+    restart: unless-stopped
+    environment: { DATABASE_URL: "postgres://sba_app:${DB_APP_PASSWORD}@db/sba", DATA_KEY: "${DATA_KEY:?}", TRUST_PROXY_HOPS: "1" }
+    volumes: [storage:/data/storage]
+    depends_on: { migrate: { condition: service_completed_successfully } }
+  web:
+    build: { context: ., dockerfile: deploy/web.Dockerfile }
+    restart: unless-stopped
+    environment: { SITE_ADDRESS: "${SITE_ADDRESS:?}" }
+    ports: ["80:80", "443:443"]
+    volumes: [caddy:/data]
+    depends_on: [api]
+  backup:
+    image: postgres:16-bookworm
+    restart: unless-stopped
+    entrypoint: ["/backup.sh", "loop"]
+    environment: { PGHOST: db, PGUSER: sba_owner, PGDATABASE: sba, PGPASSWORD: "${DB_OWNER_PASSWORD}", BACKUP_PASSPHRASE: "${BACKUP_PASSPHRASE:?}" }
+    volumes: [./deploy/backup.sh:/backup.sh:ro, storage:/data/storage:ro, ./backups:/backups]
+    depends_on: { migrate: { condition: service_completed_successfully } }
+volumes: { db: {}, storage: {}, caddy: {} }

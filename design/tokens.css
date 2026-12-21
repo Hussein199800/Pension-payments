@@ -1,0 +1,29 @@
+/* هوية المنصة: المصدر الوحيد للألوان والخط والأشكال. تقرؤه الواجهة وتقارير PDF معاً.
+   مستمدة من شعار النقابة: درع بحبر أسود، وشريط العلم الأخضر والأبيض والأسود، ونجوم حمراء.
+   الأحمر للخطر والإيقاف فقط. */
+@font-face { font-family: "Plex Arabic"; font-weight: 400; font-display: swap; src: url("./fonts/arabic-400.woff2") format("woff2"); unicode-range: U+0600-06FF, U+0750-077F, U+08A0-08FF, U+200C-200E, U+FB50-FDFF, U+FE70-FEFC; }
+@font-face { font-family: "Plex Arabic"; font-weight: 600; font-display: swap; src: url("./fonts/arabic-600.woff2") format("woff2"); unicode-range: U+0600-06FF, U+0750-077F, U+08A0-08FF, U+200C-200E, U+FB50-FDFF, U+FE70-FEFC; }
+@font-face { font-family: "Plex Arabic"; font-weight: 700; font-display: swap; src: url("./fonts/arabic-700.woff2") format("woff2"); unicode-range: U+0600-06FF, U+0750-077F, U+08A0-08FF, U+200C-200E, U+FB50-FDFF, U+FE70-FEFC; }
+@font-face { font-family: "Plex Arabic"; font-weight: 400; font-display: swap; src: url("./fonts/latin-400.woff2") format("woff2"); unicode-range: U+0000-00FF, U+2010-2027; }
+@font-face { font-family: "Plex Arabic"; font-weight: 600; font-display: swap; src: url("./fonts/latin-600.woff2") format("woff2"); unicode-range: U+0000-00FF, U+2010-2027; }
+@font-face { font-family: "Plex Arabic"; font-weight: 700; font-display: swap; src: url("./fonts/latin-700.woff2") format("woff2"); unicode-range: U+0000-00FF, U+2010-2027; }
+:root {
+  color-scheme: light;
+  --font-body: "Plex Arabic", "Segoe UI", Tahoma, sans-serif; --font-display: var(--font-body);
+  --brand: #16211b; --on-brand: #f4f7f4; --brand-2: #24332b; --on-brand-dim: #a9b8ae;
+  --accent: #0a6b3a; --accent-strong: #07532c; --accent-soft: #e2f0e7; --on-accent: #ffffff;
+  --bg: #f3f5f2; --surface: #ffffff; --surface-2: #f8faf7; --line: #dde3dc; --line-strong: #8a968d;
+  --ink: #18211c; --ink-2: #4c5a51; 
+  --ok: #0a6b3a; --ok-bg: #e2f0e7; --info: #1c5585; --info-bg: #e4eef7; --warn: #855000; --warn-bg: #fcefd6;
+  --bad: #a8182b; --bad-bg: #fae6e8; --mute: #4c5a51; --mute-bg: #e9edE8;
+  --r-s: 8px; --r-m: 12px; --r-l: 18px; --shadow: 0 12px 40px rgb(22 33 27 / .16);
+}
+[data-theme="dark"] {
+  color-scheme: dark;
+  --brand: #0c130f; --on-brand: #eef3ef; --brand-2: #1b2821; --on-brand-dim: #94a59a;
+  --accent: #5fc48c; --accent-strong: #86d8a9; --accent-soft: #173626; --on-accent: #08160e;
+  --bg: #111915; --surface: #18221c; --surface-2: #1d2922; --line: #2c3a32; --line-strong: #71837a;
+  --ink: #e9efea; --ink-2: #adbbb2;
+  --ok: #7ad3a1; --ok-bg: #173626; --info: #92c4ee; --info-bg: #17304a; --warn: #f0bd68; --warn-bg: #3d2d10;
+  --bad: #ff9ba6; --bad-bg: #451a21; --mute: #adbbb2; --mute-bg: #28352e; --shadow: 0 12px 40px rgb(0 0 0 / .5);
+}
