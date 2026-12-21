@@ -9,4 +9,7 @@ export const HOLDER: Record<string, "branch" | "central" | "none"> = {
 export const PAY_STATUS: Record<string, string> = {
   due: "مستحق", approved: "معتمد للصرف", listed: "مدرج في قائمة الصرف", paid: "تم الصرف", late: "متأخر عن الصرف", suspended: "موقوف", cancelled: "ملغى بقرار",
 };
-export const PENSION_STATUS: Record<string, string> = { active: "فعّال", suspended: "موقوف", cancelled: "ملغى" };
+export const PENSION_STATUS: Record<string, string> = { active: "فعّال", suspended: "موقوف", cancelled: "ملغى", ended: "منتهٍ" };
+export const RELATION: Record<string, string> = { spouse: "زوج/زوجة", son: "ابن", daughter: "ابنة", father: "أب", mother: "أم", sister: "أخت" };
+export const HEIR_STOP: Record<string, string> = { married: "زواج", hasIncome: "عمل أو مورد يكفي", remarried: "زواج الأرمل أو الأرملة", study: "انتهاء الدراسة أو انقطاعها", other: "سبب آخر" };
+export const PAYOUT: Record<string, string> = { bank: "حساب مصرفي", post: "السورية للبريد أو خدمة حوالات", branch: "مقر الفرع", other: "طريقة أخرى" };

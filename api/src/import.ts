@@ -10,6 +10,7 @@ const FIELDS: { k: string; t: string; alias?: string[]; type?: "date" | "money";
   { k: "father_name", t: "اسم الأب" }, { k: "mother_name", t: "اسم الأم" }, { k: "national_id", t: "الرقم الوطني" }, { k: "birth_date", t: "تاريخ الميلاد", type: "date" }, { k: "phone", t: "الهاتف", alias: ["رقم الهاتف", "الموبايل", "الجوال"] }, { k: "address", t: "العنوان" },
   { k: "enrolled_on", t: "تاريخ الانتساب", alias: ["تاريخ حلف اليمين"], type: "date" }, { k: "master_on", t: "تاريخ القيد أستاذاً", type: "date" }, { k: "retired_on", t: "تاريخ التقاعد", type: "date" }, { k: "decision_number", t: "رقم القرار", alias: ["رقم قرار الإحالة"] }, { k: "decision_date", t: "تاريخ القرار", type: "date" },
   { k: "start_on", t: "بدء الاستحقاق", alias: ["تاريخ بدء الاستحقاق"], type: "date" }, { k: "amount", t: "قيمة الراتب", alias: ["الراتب", "الراتب التقاعدي"], type: "money" }, { k: "currency", t: "العملة" },
+  { k: "payout_provider", t: "المصرف", alias: ["اسم المصرف", "البنك"] }, { k: "account", t: "رقم الحساب", alias: ["رقم الحساب المصرفي", "الحساب"] },
 ];
 const digits = (s: string) => s.replace(/[٠-٩]/g, (d) => String("٠١٢٣٤٥٦٧٨٩".indexOf(d))).replace(/[۰-۹]/g, (d) => String("۰۱۲۳۴۵۶۷۸۹".indexOf(d)));
 export const norm = (s: string) => digits(s).replace(/[\u064B-\u0652\u0640]/g, "").replace(/[أإآ]/g, "ا").replace(/ى/g, "ي").replace(/ة/g, "ه").replace(/\s+/g, " ").trim();
@@ -65,6 +66,8 @@ export async function importer(app: FastifyInstance) {
         if (v.branch_id && v.bar_number) { if (known.has(key)) errors.push("مكرر: الرقم النقابي مسجّل مسبقاً في هذا الفرع أو مكرر في الملف"); known.add(key); }
         if (v.national_id) { if (!/^\d{8,14}$/.test(v.national_id)) errors.push("الرقم الوطني غير صالح"); else { v.nh = blindIndex(v.national_id); v.ne = encText(v.national_id); if (ids.has(v.nh)) errors.push("مكرر: الرقم الوطني"); ids.add(v.nh); } }
         delete v.national_id;
+        if (v.account || v.payout_provider) { const a = (v.account ?? "").replace(/[\s-]/g, ""); if (!v.payout_provider || !/^[A-Za-z0-9]{4,40}$/.test(a)) errors.push("طريقة الصرف تتطلب اسم المصرف ورقم حساب صالحاً معاً"); else if (!v.amount) errors.push("طريقة الصرف تتطلب راتباً قائماً"); else { v.ae = encText(a); v.a4 = a.slice(-4); } }
+        delete v.account;
         if ((v.amount || v.start_on || v.currency) && !(v.amount && v.start_on && v.currency)) errors.push("بيانات الراتب تتطلب القيمة وتاريخ بدء الاستحقاق والعملة معاً");
         if (v.enrolled_on && v.retired_on && v.retired_on < v.enrolled_on) errors.push("تاريخ التقاعد يسبق تاريخ الانتساب");
         rows.push({ sheet: ws.name, row: r, v, errors });
@@ -88,6 +91,7 @@ export async function importer(app: FastifyInstance) {
       if (v.amount) {
         const [p] = await q("INSERT INTO pensions(lawyer_id,start_on) VALUES ($1,$2) RETURNING id", [l.id, v.start_on]);
         await q("INSERT INTO pension_amounts(pension_id,amount,currency,effective_from,reason,decision_ref,created_by) VALUES ($1,$2,$3,$4,'مستورد من ملفات Excel',$5,$6)", [p.id, v.amount, v.currency, v.start_on, v.decision_number, u.id]); pensions++;
+        if (v.ae) await q("INSERT INTO payout_methods(pension_id,method,provider,account_enc,account_last4,note,created_by) VALUES ($1,'bank',$2,$3,$4,'مستورد من ملفات Excel',$5)", [p.id, v.payout_provider, v.ae, v.a4, u.id]);
       }
     }
     await q("UPDATE import_batches SET committed_at=now(), committed_by=$2 WHERE id=$1", [id, u.id]);

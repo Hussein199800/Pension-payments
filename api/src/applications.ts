@@ -30,7 +30,7 @@ const zAction = z.object({
 });
 
 export const missingDocs = (q: Q, lawyerId: number, accepted: boolean) => q<{ id: number; name: string }>(
-  `SELECT id, name FROM document_types t WHERE active AND required_for_application AND NOT EXISTS (SELECT 1 FROM documents d WHERE d.lawyer_id=$1 AND d.type_id=t.id AND d.status ${accepted ? "= 'accepted'" : "<> 'rejected'"}) ORDER BY id`, [lawyerId]);
+  `SELECT id, name FROM document_types t WHERE active AND required_for_application AND NOT EXISTS (SELECT 1 FROM documents d WHERE d.lawyer_id=$1 AND d.heir_id IS NULL AND d.type_id=t.id AND d.status ${accepted ? "= 'accepted'" : "<> 'rejected'"}) ORDER BY id`, [lawyerId]);
 
 /** المدخلات تمر إلى محرّك الحساب نفسه المستخدم في «حاسبة المحامي»؛ لا معادلات هنا. */
 async function calculate(q: Q, a: any, b: z.infer<typeof zAction>) {
@@ -48,6 +48,7 @@ async function act(q: Q, u: User, id: number, b: z.infer<typeof zAction>) {
   if (!a) return notFound();
   const d = ACTIONS[b.action]; must(u, d.perm);
   if (!d.from.includes(a.status)) throw new HttpError(409, `لا يمكن تنفيذ «${d.label}» والطلب في حالة «${APP_STATUS[a.status]}»`);
+  if (b.action !== "reject" && (await q("SELECT 1 FROM deaths WHERE lawyer_id=$1 AND status='confirmed'", [a.lawyer_id])).length) throw new HttpError(409, "سُجّلت وفاة المحامي؛ يُتابع الملف من قسم الورثة");
   const set: Record<string, unknown> = {}; let note = b.note ?? null;
   const link = `/applications/${id}`;
   const tell = (to: any[], ev: string, t: string, m: string) => notify(q, a.lawyer_id, to, ev, t, m, link);
@@ -114,6 +115,7 @@ export async function applications(app: FastifyInstance) {
   route(app, "POST", "/applications", "apps.create", async ({ q, u, body }) => {
     if (!(await q("SELECT 1 FROM lawyers WHERE id=$1", [body.lawyer_id])).length) notFound();
     if ((await q("SELECT 1 FROM pensions WHERE lawyer_id=$1", [body.lawyer_id])).length) bad("لهذا المحامي راتب تقاعدي مسجّل مسبقاً");
+    if ((await q("SELECT 1 FROM deaths WHERE lawyer_id=$1 AND status <> 'rejected'", [body.lawyer_id])).length) bad("على هذا الملف بلاغ وفاة؛ يُتابع من قسم الورثة");
     const [a] = await q("INSERT INTO applications(lawyer_id,submitted_on,notes,created_by) VALUES ($1,$2,$3,$4) RETURNING id, number", [body.lawyer_id, body.submitted_on, body.notes ?? null, u.id]);
     await q("INSERT INTO application_events(application_id,actor_id,action,to_status,note) VALUES ($1,$2,'تسجيل الطلب','registered',$3)", [a.id, u.id, body.notes ?? null]);
     await notify(q, body.lawyer_id, ["lawyer", "branch", "central"], "app_registered", "سُجّل طلب التقاعد", `رقم الطلب الإلكتروني: ${a.number}`, `/applications/${a.id}`);

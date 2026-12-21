@@ -28,25 +28,28 @@ async function fullFile(q: Q, id: number, lawyer: boolean) {
   delete l.national_id_enc; delete l.national_id_hash;
   const [apps, documents, requests, [pension], suspensions, payments] = [
     await q("SELECT id, number, status, submitted_on, status_since, decision_number, decision_date, entitlement_start FROM applications WHERE lawyer_id=$1 ORDER BY id DESC", [id]),
-    await q("SELECT d.id, d.type_id, t.name type, d.file_name, d.mime, d.size, d.status, d.review_note, d.uploaded_at, d.lawyer_visible FROM documents d JOIN document_types t ON t.id=d.type_id WHERE d.lawyer_id=$1 ORDER BY d.id DESC", [id]),
-    await q("SELECT r.id, t.name type, r.type_id, r.note, r.requested_at FROM document_requests r JOIN document_types t ON t.id=r.type_id WHERE r.lawyer_id=$1 AND r.fulfilled_at IS NULL ORDER BY r.id", [id]),
-    await q("SELECT * FROM pensions_v WHERE lawyer_id=$1", [id]),
-    await q(`SELECT s.id, r.name reason, s.details, s.suspended_on, s.requested_by_party, s.reactivation_steps, s.executed_at, s.lifted_on, s.lift_note${lawyer ? "" : ", u.full_name executed_by, u2.full_name lifted_by"}
-             FROM suspensions s JOIN suspension_reasons r ON r.id=s.reason_id JOIN users u ON u.id=s.executed_by LEFT JOIN users u2 ON u2.id=s.lifted_by WHERE s.lawyer_id=$1 ORDER BY s.id DESC`, [id]),
-    await q(`SELECT p.id, p.month, p.amount, p.currency, p.status, p.display_status, p.pay_by, p.approved_at, p.listed_at, p.paid_on, p.paid_ref, pl.number list_number, coalesce(p.paid_ref, pl.financial_ref) financial_ref, p.cancel_decision${lawyer ? "" : ", p.notes"}
-             FROM payments_v p LEFT JOIN pay_lists pl ON pl.id=p.list_id WHERE p.lawyer_id=$1 ORDER BY p.month DESC`, [id]),
+    await q("SELECT d.id, d.type_id, d.heir_id, (SELECT h.full_name FROM heirs h WHERE h.id=d.heir_id) heir_name, t.name type, d.file_name, d.mime, d.size, d.status, d.review_note, d.uploaded_at, d.lawyer_visible FROM documents d JOIN document_types t ON t.id=d.type_id WHERE d.lawyer_id=$1 ORDER BY d.id DESC", [id]),
+    await q("SELECT r.id, r.heir_id, (SELECT h.full_name FROM heirs h WHERE h.id=r.heir_id) heir_name, t.name type, r.type_id, r.note, r.requested_at FROM document_requests r JOIN document_types t ON t.id=r.type_id WHERE r.lawyer_id=$1 AND r.fulfilled_at IS NULL ORDER BY r.id", [id]),
+    await q("SELECT * FROM pensions_v WHERE lawyer_id=$1 AND kind='own'", [id]),
+    await q(`SELECT s.id, s.pension_id, h.full_name heir_name, r.name reason, s.details, s.suspended_on, s.requested_by_party, s.reactivation_steps, s.executed_at, s.lifted_on, s.lift_note${lawyer ? "" : ", u.full_name executed_by, u2.full_name lifted_by"}
+             FROM suspensions s JOIN suspension_reasons r ON r.id=s.reason_id JOIN users u ON u.id=s.executed_by LEFT JOIN users u2 ON u2.id=s.lifted_by JOIN pensions n ON n.id=s.pension_id LEFT JOIN heirs h ON h.id=n.heir_id WHERE s.lawyer_id=$1 ORDER BY s.id DESC`, [id]),
+    await q(`SELECT p.id, p.month, p.amount, p.currency, p.status, p.display_status, p.pay_by, p.approved_at, p.listed_at, p.paid_on, p.paid_ref, pl.number list_number, coalesce(p.paid_ref, pl.financial_ref) financial_ref, p.cancel_decision${lawyer ? "" : ", p.notes, p.death_hold"}
+             FROM payments_v p LEFT JOIN pay_lists pl ON pl.id=p.list_id WHERE p.lawyer_id=$1 AND p.kind='own' ORDER BY p.month DESC`, [id]),
   ];
   const amounts = pension ? await q(`SELECT a.amount, a.currency, a.effective_from, a.reason, a.decision_ref, a.created_at FROM pension_amounts a WHERE pension_id=$1 ORDER BY effective_from DESC, id DESC`, [pension.id]) : [];
+  const [payout] = pension ? await q("SELECT method, provider, recipient, account_last4, created_at FROM payout_methods WHERE pension_id=$1 ORDER BY id DESC LIMIT 1", [pension.id]) : [];
+  const [death] = lawyer ? [] : await q("SELECT id, died_on, status FROM deaths WHERE lawyer_id=$1 AND status <> 'rejected'", [id]);
+  const heirs = death ? await q("SELECT id, full_name FROM heirs WHERE lawyer_id=$1 AND removed_at IS NULL ORDER BY id", [id]) : [];
   const app = apps[0];
   const timeline = app ? await q(`SELECT e.id, e.at, e.action, e.from_status, e.to_status, e.note${lawyer ? "" : ", u.full_name actor"} FROM application_events e LEFT JOIN users u ON u.id=e.actor_id WHERE application_id=$1 ORDER BY e.id`, [app.id]) : [];
-  return { lawyer: { ...l, national_id }, applications: apps.map((a) => ({ ...a, holder: HOLDER[a.status] })), timeline, documents, requests, pension: pension ?? null, amounts, suspensions, payments };
+  return { lawyer: { ...l, national_id }, applications: apps.map((a) => ({ ...a, holder: HOLDER[a.status] })), timeline, documents, requests, pension: pension ?? null, payout: payout ?? null, death: death ?? null, heirs, amounts, suspensions, payments };
 }
 
 export async function lawyers(app: FastifyInstance) {
   route(app, "GET", "/lawyers", "staff", async ({ q, query }) => {
     const w = lawyerFilter(query), pg = paging(query);
     const sort = ({ name: "l.full_name", bar: "l.bar_number", retired: "l.retired_on DESC NULLS LAST", amount: "p.amount DESC NULLS LAST" } as any)[query.sort] ?? "l.id DESC";
-    const from = "FROM lawyers l JOIN branches b ON b.id=l.branch_id LEFT JOIN pensions_v p ON p.lawyer_id=l.id";
+    const from = "FROM lawyers l JOIN branches b ON b.id=l.branch_id LEFT JOIN pensions_v p ON p.lawyer_id=l.id AND p.kind='own'";
     const rows = await q(`SELECT l.id, l.bar_number, l.full_name, b.name branch, l.retired_on, p.status pension_status, p.amount, p.currency,
       (SELECT a.status FROM applications a WHERE a.lawyer_id=l.id ORDER BY a.id DESC LIMIT 1) app_status ${from} ${w.sql} ORDER BY ${sort}, l.id ${pg.sql}`, w.args);
     const [{ n }] = await q(`SELECT count(*)::int n ${from} ${w.sql}`, w.args);
@@ -82,6 +85,7 @@ export async function lawyers(app: FastifyInstance) {
   route(app, "POST", "/lawyers/:id/account", "lawyers.edit", async ({ q, id }) => {
     const [l] = await q("SELECT l.*, b.code FROM lawyers l JOIN branches b ON b.id=l.branch_id WHERE l.id=$1", [id]);
     if (!l) return notFound();
+    if ((await q("SELECT 1 FROM deaths WHERE lawyer_id=$1 AND status='confirmed'", [id])).length) bad("سُجّلت وفاة المحامي؛ لا يُصدر حساب باسمه");
     const password = tempPassword(), hash = await hashPassword(password);
     const [ex] = await q("SELECT id, username FROM users WHERE lawyer_id=$1", [id]);
     if (ex) {

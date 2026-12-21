@@ -3,7 +3,7 @@ import { z } from "zod";
 import { bad, notFound } from "./db.ts";
 import { paging, route, Where, notify, zId, zMoney, zMonth, zOpt, zText } from "./http.ts";
 import { amountFor, loadValues } from "./calc.ts";
-import { APP_STATUS, PAY_STATUS, PENSION_STATUS } from "./labels.ts";
+import { APP_STATUS, HEIR_STOP, PAY_STATUS, PAYOUT, PENSION_STATUS, RELATION } from "./labels.ts";
 import { GRANTABLE, PERMISSIONS } from "./permissions.ts";
 import { hashPassword, tempPassword } from "./security.ts";
 
@@ -16,19 +16,20 @@ const zUser = z.object({ full_name: zText(150), role: z.enum(["admin", "central"
 export async function admin(app: FastifyInstance) {
   route(app, "GET", "/meta", "any", async ({ q }) => ({
     branches: await q("SELECT id, code, name, active FROM branches ORDER BY id"), document_types: await q("SELECT * FROM document_types ORDER BY active DESC, id"), reasons: await q("SELECT * FROM suspension_reasons ORDER BY active DESC, id"),
-    app_status: APP_STATUS, pay_status: PAY_STATUS, pension_status: PENSION_STATUS, permissions: PERMISSIONS, grantable: GRANTABLE,
+    app_status: APP_STATUS, pay_status: PAY_STATUS, pension_status: PENSION_STATUS, relation: RELATION, heir_stop: HEIR_STOP, payout: PAYOUT, permissions: PERMISSIONS, grantable: GRANTABLE,
   }));
   route(app, "GET", "/dashboard", "staff", async ({ q, u, query }) => {
     const b = u.role === "branch" ? u.branch_id : Number(query.branch) || null, L = "l.branch_id = coalesce($1::int, l.branch_id)";
     const [month] = await q("SELECT max(month) m FROM pay_periods");
     return {
       month: month.m,
-      pensions: await q(`SELECT p.status, p.currency, count(*)::int n, sum(p.amount) total FROM pensions_v p JOIN lawyers l ON l.id=p.lawyer_id WHERE ${L} GROUP BY 1,2`, [b]),
+      pensions: await q(`SELECT p.status, p.kind, p.currency, count(*)::int n, sum(p.amount) total FROM pensions_v p JOIN lawyers l ON l.id=p.lawyer_id WHERE p.status <> 'ended' AND ${L} GROUP BY 1,2,3`, [b]),
       apps: await q(`SELECT a.status, count(*)::int n FROM applications a JOIN lawyers l ON l.id=a.lawyer_id WHERE ${L} GROUP BY 1`, [b]),
       payments: await q(`SELECT p.display_status status, p.currency, count(*)::int n, sum(p.amount) total FROM payments_v p JOIN lawyers l ON l.id=p.lawyer_id WHERE p.month=$2 AND ${L} GROUP BY 1,2`, [b, month.m]),
       unpaid: (await q(`SELECT count(*)::int n FROM payments_v p JOIN lawyers l ON l.id=p.lawyer_id WHERE p.display_status='late' AND ${L}`, [b]))[0].n,
       requests: (await q(`SELECT count(DISTINCT r.lawyer_id)::int n FROM document_requests r JOIN lawyers l ON l.id=r.lawyer_id WHERE r.fulfilled_at IS NULL AND ${L}`, [b]))[0].n,
-      branches: await q(`SELECT b.id, b.name, count(p.id)::int n, coalesce(sum(p.amount),0) total, p.currency FROM branches b LEFT JOIN lawyers l ON l.branch_id=b.id LEFT JOIN pensions_v p ON p.lawyer_id=l.id AND p.status<>'cancelled' WHERE b.id = coalesce($1::int, b.id) GROUP BY b.id, p.currency ORDER BY b.id`, [b]),
+      deaths: (await q(`SELECT count(*) FILTER (WHERE d.status='reported')::int reported, count(*) FILTER (WHERE d.status='confirmed' AND c.status IS DISTINCT FROM 'approved')::int open FROM deaths d JOIN lawyers l ON l.id=d.lawyer_id LEFT JOIN heir_cases c ON c.lawyer_id=d.lawyer_id WHERE ${L}`, [b]))[0],
+      branches: await q(`SELECT b.id, b.name, count(p.id)::int n, coalesce(sum(p.amount),0) total, p.currency FROM branches b LEFT JOIN lawyers l ON l.branch_id=b.id LEFT JOIN pensions_v p ON p.lawyer_id=l.id AND p.status NOT IN ('cancelled','ended') WHERE b.id = coalesce($1::int, b.id) GROUP BY b.id, p.currency ORDER BY b.id`, [b]),
       months: await q(`SELECT p.month, p.currency, sum(p.amount) FILTER (WHERE p.status<>'cancelled') total, coalesce(sum(p.amount) FILTER (WHERE p.status='paid'),0) paid FROM payments p JOIN lawyers l ON l.id=p.lawyer_id WHERE ${L} AND p.month > current_date - interval '13 months' GROUP BY 1,2 ORDER BY 1`, [b]),
       recent: await q(`SELECT e.id, e.at, e.action, u.full_name actor, l.full_name lawyer, a.id application_id, a.number, b.name branch FROM application_events e JOIN applications a ON a.id=e.application_id JOIN lawyers l ON l.id=a.lawyer_id JOIN branches b ON b.id=l.branch_id LEFT JOIN users u ON u.id=e.actor_id WHERE ${L} ORDER BY e.id DESC LIMIT 8`, [b]),
     };
@@ -74,7 +75,7 @@ export async function admin(app: FastifyInstance) {
   // تطبيق زيادة عامة: يعيد الاحتساب بالمحرّك لكل راتب معروف الأساس، ويذكر ما لم يمكن احتسابه
   route(app, "POST", "/pension-values/:id/apply", "pensions.adjust", async ({ q, u, id }) => {
     const v = (await loadValues(q)).find((x) => x.id === id); if (!v) return notFound();
-    const rows = await q("SELECT p.id, p.lawyer_id, p.basis FROM pensions p WHERE p.status <> 'cancelled' AND p.start_on < $1 AND NOT EXISTS (SELECT 1 FROM pension_amounts a WHERE a.pension_id=p.id AND a.effective_from >= $1)", [v.from]);
+    const rows = await q("SELECT p.id, p.lawyer_id, p.basis FROM pensions p WHERE p.status <> 'cancelled' AND p.start_on < $1 AND (p.kind='heir' OR p.end_on IS NULL OR p.end_on >= $1) AND NOT EXISTS (SELECT 1 FROM pension_amounts a WHERE a.pension_id=p.id AND a.effective_from >= $1)", [v.from]);
     let applied = 0; const skipped: number[] = [];
     for (const p of rows) {
       if (!p.basis) { skipped.push(p.lawyer_id); continue; }

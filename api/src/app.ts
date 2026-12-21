@@ -10,6 +10,7 @@ import { auth } from "./auth.ts";
 import { config } from "./config.ts";
 import { HttpError, pool } from "./db.ts";
 import { files } from "./files.ts";
+import { heirs } from "./heirs.ts";
 import { importer } from "./import.ts";
 import { lawyers } from "./lawyers.ts";
 import { payroll } from "./payroll.ts";
@@ -34,7 +35,7 @@ export async function build(logger = true) {
   app.addHook("onSend", async (_, r) => { if (!r.getHeader("cache-control")) r.header("cache-control", "no-store"); });
   await app.register(async (api) => {
     await auth(api);
-    for (const m of [admin, lawyers, applications, files, payroll, reports, importer]) await m(api);
+    for (const m of [admin, lawyers, applications, files, payroll, heirs, reports, importer]) await m(api);
     api.get("/health", async () => { await pool.query("SELECT 1"); return { ok: true }; });
   }, { prefix: "/api" });
   return app;

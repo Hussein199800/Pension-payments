@@ -77,7 +77,7 @@ test("الإيقاف: محفوظ، ويوقف غير المصروف، ولا ي�
   const st = (await ok(calc("GET", `/lawyers/${lawyer}`))).payments.map((x: any) => [x.month.slice(5, 7), x.status]); assert.deepEqual(st, [["08", "suspended"], ["07", "due"], ["03", "paid"]]);
   const seen = await ok(l1("GET", "/portal")); assert.equal(seen.suspensions[0].reason, "عدم تجديد الوثائق السنوية"); assert.equal(seen.requests.length, 1);
   await assert.rejects(sup.query("UPDATE suspensions SET suspended_on='2026-01-01'")); await assert.rejects(sup.query("DELETE FROM suspensions"));
-  const r = { lifted_on: today, note: "اكتملت الوثائق", release_arrears: true }; await ok(appr("POST", `/pensions/${pension}/reactivate`, r), 400);
+  const r = { lifted_on: today, note: "اكتملت الوثائق"}; await ok(appr("POST", `/pensions/${pension}/reactivate`, r), 400);
   const d = (await ok(upload(b1, lawyer))).id; await ok(appr("POST", `/pensions/${pension}/reactivate`, r), 400); await ok(calc("POST", `/documents/${d}/review`, { status: "accepted" }));
   assert.equal((await ok(appr("POST", `/pensions/${pension}/reactivate`, r))).released, 1);
 });
@@ -108,12 +108,12 @@ test("التقارير: كل تقرير يعمل بكل صيغة ويلتزم ب
 });
 test("استيراد Excel: معاينة، أخطاء واضحة، ثم تنفيذ مرة واحدة", async () => {
   const wb = new ExcelJS.Workbook(), ws = wb.addWorksheet("فرع حمص"); ws.addRow(["كشف المتقاعدين"]);
-  ws.addRow(["الرقم النقابي", "الاسم", "تاريخ الانتساب", "بدء الاستحقاق", "الراتب التقاعدي", "العملة", "الرقم الوطني"]);
-  ws.addRow(["٥٥", "محمد الاختبار", "1/2/1990", new Date("2020-05-01T00:00:00Z"), "٤٬٠٠٠", "ل.س", "99999999999"]); ws.addRow(["56", "بلا راتب", "1990"]); ws.addRow(["55", "مكرر", ""]); ws.addRow(["57", "دون راتب", null]);
+  ws.addRow(["الرقم النقابي", "الاسم", "تاريخ الانتساب", "بدء الاستحقاق", "الراتب التقاعدي", "العملة", "الرقم الوطني", "المصرف", "رقم الحساب"]);
+  ws.addRow(["٥٥", "محمد الاختبار", "1/2/1990", new Date("2020-05-01T00:00:00Z"), "٤٬٠٠٠", "ل.س", "99999999999", "مصرف الاختبار", "٧٧٧٧-٨٨٨٨"]); ws.addRow(["56", "بلا راتب", "1990"]); ws.addRow(["55", "مكرر", ""]); ws.addRow(["57", "دون راتب", null]);
   const [b, h] = form({}, Buffer.from(await wb.xlsx.writeBuffer()), "a.xlsx"); await ok(b1("POST", "/import/preview", b, h), 403); const p = await ok(admin("POST", "/import/preview", b, h));
-  assert.deepEqual([p.summary.total, p.summary.valid, p.summary.invalid, p.summary.with_pension], [4, 2, 2, 1]); assert.ok(!(await sup.query("SELECT rows::text t FROM import_batches")).rows[0].t.includes("99999999999"));
+  assert.deepEqual([p.summary.total, p.summary.valid, p.summary.invalid, p.summary.with_pension], [4, 2, 2, 1]); assert.ok(!(await sup.query("SELECT rows::text t FROM import_batches")).rows[0].t.includes("99999999999")); assert.ok(!(await sup.query("SELECT rows::text t FROM import_batches")).rows[0].t.includes("77778888"));
   assert.deepEqual(await ok(admin("POST", `/import/${p.id}/commit`)), { lawyers: 2, pensions: 1 }); await ok(admin("POST", `/import/${p.id}/commit`), 409);
-  const l = (await sup.query("SELECT l.*, b.name FROM lawyers l JOIN branches b ON b.id=branch_id WHERE bar_number='55'")).rows[0]; assert.equal(l.enrolled_on, "1990-02-01"); assert.equal(l.name, "حمص");
+  const l = (await sup.query("SELECT l.*, b.name FROM lawyers l JOIN branches b ON b.id=branch_id WHERE bar_number='55'")).rows[0]; assert.equal(l.enrolled_on, "1990-02-01"); assert.equal(l.name, "حمص"); assert.equal((await sup.query("SELECT m.account_last4 a FROM payout_methods m JOIN pensions p ON p.id=m.pension_id WHERE p.lawyer_id=$1", [l.id])).rows[0].a, "8888");
 });
 test("الدخول: قفل بعد المحاولات، وCSRF، وإلغاء الجلسة عند التعطيل", async () => {
   const id = await user("lock", "central"); const s = await login("lock"); const raw = await app.inject({ method: "POST", url: "/api/notifications/read" }); assert.equal(raw.statusCode, 401);
@@ -124,8 +124,67 @@ test("الدخول: قفل بعد المحاولات، وCSRF، وإلغاء ا�
 test("إلغاء الراتب بقرار يلغي غير المصروف فقط", async () => {
   await ok(appr("POST", `/pensions/${pension}/cancel`, { decision: "قرار 9", from_month: "2026-03-01" })); assert.deepEqual((await ok(calc("GET", `/lawyers/${lawyer}`))).payments.map((x: any) => x.status), ["cancelled", "paid", "paid"]);
 });
+test("الوفاة والورثة: من البلاغ إلى الصرف، بحصص المحرّك نفسه", async () => {
+  const { createRequire } = await import("node:module"), C = createRequire(import.meta.url)("../engine/calc.cjs");
+  await user("dea", "central", { permissions: ["deaths.confirm", "heirs.review", "payout.edit", "apps.calculate"] }); const dea = await login("dea");
+  // متقاعد جديد برواتب ثلاثة أشهر مفتوحة: 2026-03 و07 و08
+  const L = (await ok(b1("POST", "/lawyers", { bar_number: "300", branch_id: 1, full_name: "مورث الاختبار", birth_date: "1950-01-01", enrolled_on: "1986-01-01", retired_on: "2016-01-01" }))).id;
+  const net = { y: 30, m: 0, d: 0 }, P = (await sup.query("INSERT INTO pensions(lawyer_id,start_on,basis) VALUES ($1,'2016-01-01',$2) RETURNING id", [L, JSON.stringify({ type: "ordinary", years: 30, net })])).rows[0].id;
+  for (const [d, a] of [["2016-01-01", 4000], ["2026-07-01", 16000]]) await sup.query("INSERT INTO pension_amounts(pension_id,amount,currency,effective_from,reason,created_by) VALUES ($1,$2,'ل.س',$3,'اختبار',1)", [P, a, d]);
+  assert.deepEqual(await ok(pay("POST", "/payroll/fill", { lawyer_id: L })), { created: 3 }); const acc = await ok(b1("POST", `/lawyers/${L}/account`)), portal = await login(acc.username, acc.password);
+  // طرق الصرف: رقم الحساب مشفّر ومحجوب عن الفرع وسجل التدقيق
+  const bank = { method: "bank", provider: "مصرف الاختبار", account: "1234 5678-9012" }; await ok(b1("POST", `/pensions/${P}/payout`, bank), 403); await ok(dea("POST", `/pensions/${P}/payout`, { method: "bank", provider: "x" }), 400); await ok(dea("POST", `/pensions/${P}/payout`, bank));
+  assert.equal((await ok(b1("GET", `/pensions/${P}/payout`)))[0].account, null); assert.equal((await ok(dea("GET", `/pensions/${P}/payout`)))[0].account, "123456789012"); await ok(b2("GET", `/pensions/${P}/payout`), 404);
+  assert.equal((await sup.query("SELECT count(*)::int n FROM audit_log WHERE coalesce(after::text,'') ~ '123456789012|account_enc'")).rows[0].n, 0); await assert.rejects(sup.query("UPDATE payout_methods SET provider='x'"));
+  const of = async (m: string) => (await ok(pay("GET", `/payroll/payments?month=${m}-01&q=300`))).rows, m3 = (await of("2026-03"))[0].id, m7 = (await of("2026-07"))[0].id, m8 = (await of("2026-08"))[0].id;
+  await ok(pay("POST", "/payroll/approve", { ids: [m3, m7, m8] })); const li = await ok(pay("POST", "/payroll/lists", { ids: [m3] })); assert.equal(li.missing, 0); await ok(pay("POST", "/payroll/confirm", { ids: [m3], paid_on: today, paid_ref: "R3" }));
+  const l7 = await ok(pay("POST", "/payroll/lists", { ids: [m7] })); assert.equal((await ok(pay("GET", `/reports/pay_list?list=${l7.id}`))).rows[0].account, "123456789012"); await ok(b1("GET", `/reports/pay_list?list=${l7.id}`), 403); await ok(calc("GET", `/reports/pay_list?list=${l7.id}`), 403);
+  await assert.rejects(sup.query("UPDATE payments SET payout_id=NULL WHERE id=$1", [m7]));
+  // البلاغ من الفرع يوقف الاعتماد والتأكيد حتى التوثيق
+  const died = { died_on: "2026-07-20" }; await ok(b2("POST", `/lawyers/${L}/death`, died), 404); await ok(b1("POST", `/lawyers/${L}/death`, { died_on: "2999-01-01" }), 400); const D = (await ok(b1("POST", `/lawyers/${L}/death`, died))).id; await ok(b1("POST", `/lawyers/${L}/death`, died), 409);
+  await ok(pay("POST", "/payroll/lists", { ids: [m8] }), 409); await ok(pay("POST", "/payroll/confirm", { ids: [m7], paid_on: today, paid_ref: "x" }), 409); assert.equal((await ok(pay("GET", "/payroll/payments?q=300&ids=1"))).ids.includes(m8), false);
+  await ok(b1("POST", `/deaths/${D}/confirm`, { certificate_ref: "و1" }), 403); await ok(dea("POST", `/deaths/${D}/confirm`, { certificate_ref: "و1" }), 409); assert.deepEqual(await ok(dea("POST", `/deaths/${D}/confirm`, { certificate_ref: "و1", listed_unpaid: true })), { cancelled: 1, overpaid: 0 });
+  const st = (await ok(calc("GET", `/lawyers/${L}`))); assert.equal(st.pension.status, "ended"); assert.deepEqual(st.payments.map((x: any) => x.status), ["cancelled", "suspended", "paid"]); assert.match(st.payments[1].notes, /بانتظار قرار المختص/);
+  assert.equal((await portal("GET", "/auth/me")).status, 401); await assert.rejects(login(acc.username, acc.password)); await ok(b1("POST", `/lawyers/${L}/account`), 400); await assert.rejects(sup.query("UPDATE deaths SET died_on='2026-07-01'"));
+  await ok(appr("POST", `/pensions/${P}/suspend`, { reason_id: reason, suspended_on: "2026-07-05", requested_by_party: "x", reactivation_steps: "x" }), 409); assert.deepEqual(await ok(pay("POST", "/payroll/fill", { lawyer_id: L })), { created: 0 });
+  // الورثة
+  const H = [{ full_name: "زوجة الاختبار", relation: "spouse", national_id: "11111111111" }, { full_name: "ابن قاصر", relation: "son", birth_date: "2009-05-10" }, { full_name: "ابنة الاختبار", relation: "daughter", birth_date: "1995-01-01" }, { full_name: "ابن بالغ", relation: "son", birth_date: "1980-01-01" }], hid: number[] = [];
+  await ok(b2("POST", `/lawyers/${L}/heirs`, H[0]), 404); await ok(b1("POST", `/lawyers/${L}/heirs`, { ...H[1], birth_date: null }), 400); for (const h of H) hid.push((await ok(b1("POST", `/lawyers/${L}/heirs`, h))).id); await ok(b1("POST", `/lawyers/${L}/heirs`, H[0]), 409);
+  await ok(b1("POST", `/lawyers/${L}/heir-case/calculate`, {}), 403); await ok(dea("POST", `/lawyers/${L}/heir-case/calculate`, {})); await ok(b1("PATCH", `/heirs/${hid[1]}`, { student: true }));
+  const dec = { decision_number: "و-5", decision_date: "2026-08-10" }; await ok(appr("POST", `/lawyers/${L}/heir-case/approve`, dec), 400); await ok(b1("PATCH", `/heirs/${hid[1]}`, { student: false })); await ok(calc("POST", `/lawyers/${L}/heir-case/calculate`, {})); await ok(calc("POST", `/lawyers/${L}/heir-case/approve`, dec), 403);
+  assert.deepEqual(await ok(appr("POST", `/lawyers/${L}/heir-case/approve`, dec)), { heirs: 3 }); await ok(b1("POST", `/lawyers/${L}/heirs`, { full_name: "وارث متأخر", relation: "spouse" }), 409); await ok(b1("PATCH", `/heirs/${hid[2]}`, { married: true, note: "x" }), 403); await ok(b1("PATCH", `/heirs/${hid[2]}`, { phone: "0911" }));
+  // مطابقة كل ما أنشأه النظام مع جدول المحرّك شهراً بشهر
+  for (const m of ["2026-12", "2027-01", "2027-02", "2028-01"]) await ok(pay("POST", "/payroll/periods", { month: m + "-01", pay_by: m + "-28" })); await ok(pay("POST", "/payroll/fill", { lawyer_id: L }));
+  const values = (await sup.query(`SELECT DISTINCT ON (effective_from) effective_from::text "from", full_value::float8 value FROM pension_values ORDER BY effective_from, id DESC`)).rows; await ok(appr("GET", `/lawyers/${L}/heirs`));
+  const R = C.computeCase({ type: "heirs", status: "retired", originalType: "ordinary", deathDate: "2026-07-20", untilMonth: "2028-01", heirs: H.map((h) => ({ relation: h.relation, birth: h.birth_date })), service: { mode: "dates", start: "1986-01-01", end: "2016-01-01" } }, { pensionTable: values });
+  const f = await ok(calc("GET", `/lawyers/${L}/heirs`)); assert.equal(f.pensions.length, 3); for (const p of f.pensions) { const i = hid.indexOf(p.heir_id); assert.equal(p.start_on, "2026-07-21"); assert.equal(p.payments.length, i === 1 ? 5 : 6);
+    for (const m of ["2026-07", "2026-08", "2026-12", "2027-01", "2027-02", "2028-01"]) { const s = R.schedule.periods.find((x: any) => x.from.slice(0, 7) <= m && x.to.slice(0, 7) >= m), want = s.partial ? s.amountHeirs[i] : s.monthlyHeirs[i], got = p.payments.find((x: any) => x.month === m + "-01"); assert.equal(Number(got?.amount ?? 0), want, `${p.heir_name} ${m}`); } }
+  assert.equal(f.pensions[1].end_on, "2027-12-31"); assert.equal(f.own.status, "ended"); // يتم 18 في 2027 فتتوقف حصته من 1/1/2028
+  // زواج الابنة: تتوقف من أول السنة التالية، ويُلغى غير المصروف، ثم تصحيح يعيد إنشاء ما أُلغي
+  await ok(dea("PATCH", `/heirs/${hid[2]}`, { stop_on: "2026-09-01", stop_reason: "married" }), 400); assert.deepEqual(await ok(dea("PATCH", `/heirs/${hid[2]}`, { stop_on: "2026-09-01", stop_reason: "married", note: "عقد زواج" })), { end_on: "2026-12-31", cancelled: 3, overpaid: 0 });
+  assert.equal((await ok(dea("PATCH", `/heirs/${hid[2]}`, { stop_on: null, stop_reason: null, note: "تصحيح" }))).end_on, null); assert.deepEqual(await ok(pay("POST", "/payroll/fill", { lawyer_id: L })), { created: 3 });
+  // المراجعة السنوية والإيقاف لوارث واحد دون غيره
+  assert.ok((await ok(b1("GET", "/heir-reviews?year=2027"))).rows.some((r: any) => r.id === hid[0])); assert.equal((await ok(b2("GET", "/heir-reviews?year=2027"))).total, 0); await ok(dea("POST", `/heirs/${hid[0]}/review`, { year: 2027, note: "وثائق كاملة" })); await ok(dea("POST", `/heirs/${hid[0]}/review`, { year: 2027, note: "x" }), 409); await ok(dea("POST", `/heirs/${hid[0]}/review`, { year: 2026, note: "x" }), 400);
+  const [p0, , p2] = f.pensions, stop = { reason_id: reason, suspended_on: "2026-12-01", requested_by_party: "الخزانة", reactivation_steps: "وثيقة", types: [docType] }; for (const p of [p0, p2]) await ok(appr("POST", `/pensions/${p.id}/suspend`, stop));
+  const up = async (heir: number) => { const d = (await ok(b1("POST", `/lawyers/${L}/documents`, ...form({ type_id: String(docType), heir_id: String(heir) }, PDF)))).id; await ok(calc("POST", `/documents/${d}/review`, { status: "accepted" })); }; await up(hid[0]);
+  const lift = { lifted_on: today, note: "اكتملت" }; await ok(appr("POST", `/pensions/${p2.id}/reactivate`, lift), 400); assert.equal((await ok(appr("POST", `/pensions/${p0.id}/reactivate`, lift))).released, 4);
+  const hp = (await of("2026-08")).find((r: any) => r.heir_id === hid[0]); for (const [x, o] of [["approve", {}], ["lists", {}], ["confirm", { paid_on: today, paid_ref: "R9" }]] as const) await ok(pay("POST", "/payroll/" + x, { ids: [hp.id], ...o })); assert.equal((await of("2026-08")).find((r: any) => r.id === hp.id).status, "paid");
+  await ok(b2("GET", `/lawyers/${L}/heirs`), 404); await ok(l1("GET", `/lawyers/${L}/heirs`), 403); assert.equal((await ok(b2("GET", "/deaths"))).total, 0); assert.equal((await ok(b1("GET", "/deaths"))).rows[0].status, "approved"); assert.equal((await ok(calc("GET", "/lawyers?q=300"))).total, 1);
+  for (const r of ["heirs", "payroll", "unpaid", "suspended", "liabilities", "missing_docs"]) await ok(admin("GET", "/reports/" + r)); await ok(admin("GET", `/reports/history?lawyer=${L}`)); assert.equal((await ok(b2("GET", "/reports/heirs"))).total, 0); await ok(admin("GET", "/dashboard"));
+  for (const t of ["deaths", "heirs", "heir_cases", "heir_events", "heir_reviews", "payout_methods"]) await assert.rejects(sup.query(`DELETE FROM ${t}`), t);
+});
+test("ورثة المتوفى على رأس عمله: الشرائح من المحرّك، ورفض بلاغ خاطئ", async () => {
+  const dea = await login("dea"), L = (await ok(b2("POST", "/lawyers", { bar_number: "301", branch_id: 2, full_name: "محامٍ ممارس", birth_date: "1980-01-01", enrolled_on: "2014-01-01" }))).id;
+  const D = (await ok(b2("POST", `/lawyers/${L}/death`, { died_on: "2026-08-31" }))).id; await ok(dea("POST", `/deaths/${D}/reject`, { note: "تشابه أسماء" })); await ok(b2("POST", `/lawyers/${L}/death`, { died_on: "2026-08-31" })); const D2 = (await ok(b2("GET", `/lawyers/${L}/heirs`))).death.id; await ok(b2("POST", `/lawyers/${L}/heirs`, { full_name: "أم الاختبار", relation: "mother" }));
+  await ok(calc("POST", `/lawyers/${L}/heir-case/calculate`, {}), 400); assert.deepEqual(await ok(dea("POST", `/deaths/${D2}/confirm`, { certificate_ref: "و2" })), { cancelled: 0, overpaid: 0 }); await ok(calc("POST", `/lawyers/${L}/heir-case/calculate`, {}), 400);
+  const service = { service_start: "2014-01-01" }; await ok(calc("POST", `/lawyers/${L}/heir-case/calculate`, { service }), 400); /* الأم بلا إعالة لا تستحق */ await ok(b2("POST", `/lawyers/${L}/heirs`, { full_name: "أرملة الاختبار", relation: "spouse" })); await ok(calc("POST", `/lawyers/${L}/heir-case/calculate`, { service }));
+  const c = (await ok(calc("GET", `/lawyers/${L}/heirs`))).case; assert.equal(c.details.monthly, 12000); assert.deepEqual(c.details.rows.map((r: any) => r.amount), [0, 9000]); assert.equal(c.details.start, "2026-09-01"); // 12 سنة = ثلاثة أرباع 16000؛ للزوجة 3 من 4 حصص
+  await ok(b2("POST", "/applications", { lawyer_id: L, submitted_on: today }), 400);
+});
 test("RLS: حساب التطبيق وحده لا يتجاوز العزل حتى باستعلام مباشر", async () => {
   const { pool, tx } = await import("../src/db.ts"); assert.equal((await pool.query("SELECT count(*)::int n FROM lawyers")).rows[0].n, 0); await assert.rejects(pool.query("DELETE FROM lawyers"));
   const br = { userId: 1, role: "branch" as const, branchId: 1, lawyerId: null, ip: "" }; assert.ok((await tx(br, (q) => q("SELECT DISTINCT branch_id b FROM lawyers"))).every((r) => r.b === 1));
+  for (const t of ["heirs", "deaths", "heir_cases", "pensions", "payments"]) assert.ok((await tx(br, (q) => q(`SELECT DISTINCT l.branch_id b FROM ${t} x LEFT JOIN lawyers l ON l.id=x.lawyer_id`))).every((r) => r.b === 1), t);
+  await assert.rejects(tx(br, (q) => q("INSERT INTO payout_methods(pension_id,method,created_by) SELECT min(id),'branch',1 FROM pensions"))); const law = { userId: 1, role: "lawyer" as const, branchId: null, lawyerId: lawyer, ip: "" }; for (const t of ["heirs", "deaths", "heir_cases"]) assert.equal((await tx(law, (q) => q(`SELECT 1 FROM ${t}`))).length, 0);
   await assert.rejects(tx(br, (q) => q("UPDATE applications SET calc_amount=1"))); assert.equal((await tx(br, (q) => q("UPDATE payments SET notes='x' RETURNING id"))).length, 0);
 });

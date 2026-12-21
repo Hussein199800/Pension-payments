@@ -21,27 +21,29 @@ export async function readForm(req: FastifyRequest) {
   return { fields, file: file! };
 }
 
-export async function saveDocument(q: Q, u: User, lawyerId: number, f: { name: string; data: Buffer }, typeId: number, applicationId: number | null, visible: boolean) {
+export async function saveDocument(q: Q, u: User, lawyerId: number, f: { name: string; data: Buffer }, typeId: number, applicationId: number | null, visible: boolean, heirId: number | null = null) {
   const mime = sniff(f.data) ?? bad("نوع الملف غير مسموح. الأنواع المقبولة: PDF أو JPG أو PNG");
   const key = randomUUID();
   await mkdir(config.storageDir, { recursive: true });
   await writeFile(path.join(config.storageDir, key), encrypt(f.data), { mode: 0o600, flag: "wx" });
-  const [d] = await q(`INSERT INTO documents(lawyer_id,application_id,type_id,file_name,mime,size,sha256,storage_key,uploaded_by,lawyer_visible) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING id`,
-    [lawyerId, applicationId, typeId, f.name, mime, f.data.length, sha256(f.data), key, u.id, visible]);
-  await q("UPDATE document_requests SET fulfilled_by_document=$1, fulfilled_at=now() WHERE lawyer_id=$2 AND type_id=$3 AND fulfilled_at IS NULL", [d.id, lawyerId, typeId]);
+  const [d] = await q(`INSERT INTO documents(lawyer_id,application_id,type_id,file_name,mime,size,sha256,storage_key,uploaded_by,lawyer_visible,heir_id) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING id`,
+    [lawyerId, applicationId, typeId, f.name, mime, f.data.length, sha256(f.data), key, u.id, visible, heirId]);
+  await q("UPDATE document_requests SET fulfilled_by_document=$1, fulfilled_at=now() WHERE lawyer_id=$2 AND type_id=$3 AND heir_id IS NOT DISTINCT FROM $4 AND fulfilled_at IS NULL", [d.id, lawyerId, typeId, heirId]);
   return d.id as number;
 }
 
-export async function requestDocs(q: Q, u: User, lawyerId: number, types: number[], note: string | null, applicationId: number | null, suspensionId: number | null) {
-  for (const t of new Set(types)) await q("INSERT INTO document_requests(lawyer_id,application_id,suspension_id,type_id,note,requested_by) VALUES ($1,$2,$3,$4,$5,$6)", [lawyerId, applicationId, suspensionId, t, note, u.id]);
+export async function requestDocs(q: Q, u: User, lawyerId: number, types: number[], note: string | null, applicationId: number | null, suspensionId: number | null, heirId: number | null = null) {
+  for (const t of new Set(types)) await q("INSERT INTO document_requests(lawyer_id,application_id,suspension_id,type_id,note,requested_by,heir_id) VALUES ($1,$2,$3,$4,$5,$6,$7)", [lawyerId, applicationId, suspensionId, t, note, u.id, heirId]);
 }
 
 export async function files(app: FastifyInstance) {
   route(app, "POST", "/lawyers/:id/documents", "docs.upload", async ({ q, u, req, id }) => {
     if (!(await q("SELECT 1 FROM lawyers WHERE id=$1", [id])).length) notFound();
     const { fields, file } = await readForm(req);
+    const heir = fields.heir_id ? zId.parse(fields.heir_id) : null;
+    if (heir && !(await q("SELECT 1 FROM heirs WHERE id=$1 AND lawyer_id=$2", [heir, id])).length) notFound();
     const [a] = await q("SELECT id FROM applications WHERE lawyer_id=$1 AND status NOT IN ('rejected','completed')", [id]);
-    return { id: await saveDocument(q, u, id, file, zId.parse(fields.type_id), a?.id ?? null, u.role === "branch" || fields.lawyer_visible !== "false") };
+    return { id: await saveDocument(q, u, id, file, zId.parse(fields.type_id), a?.id ?? null, u.role === "branch" || fields.lawyer_visible !== "false", heir) };
   });
   route(app, "GET", "/documents/:id/file", "any", async ({ q, id, reply }) => {
     const [d] = await q("SELECT * FROM documents WHERE id=$1", [id]); // RLS يحدد من يراها
@@ -53,10 +55,10 @@ export async function files(app: FastifyInstance) {
   });
   route(app, "POST", "/documents/:id/review", "docs.review", async ({ q, u, id, body }) => {
     if (body.status === "rejected" && !body.note) bad("اذكر سبب رفض الوثيقة");
-    const [d] = await q("UPDATE documents SET status=$2, review_note=$3, reviewed_by=$4, reviewed_at=now() WHERE id=$1 RETURNING lawyer_id, application_id, type_id", [id, body.status, body.note ?? null, u.id]);
+    const [d] = await q("UPDATE documents SET status=$2, review_note=$3, reviewed_by=$4, reviewed_at=now() WHERE id=$1 RETURNING lawyer_id, application_id, type_id, heir_id", [id, body.status, body.note ?? null, u.id]);
     if (!d) return notFound();
     if (body.status === "rejected") {
-      await requestDocs(q, u, d.lawyer_id, [d.type_id], body.note, d.application_id, null);
+      await requestDocs(q, u, d.lawyer_id, [d.type_id], body.note, d.application_id, null, d.heir_id);
       await notify(q, d.lawyer_id, ["lawyer", "branch"], "docs_requested", "وثيقة تحتاج إلى تحديث", body.note, `/lawyers/${d.lawyer_id}`);
     }
   }, z.object({ status: z.enum(["accepted", "rejected"]), note: zOpt() }));
