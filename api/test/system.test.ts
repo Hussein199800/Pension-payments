@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import assert from "node:assert/strict"; import { after, before, test } from "node:test"; import ExcelJS from "exceljs";
 import { app, cleanup, form, login, PDF, sup, user, type Client } from "./helper.ts";
 after(cleanup);
@@ -102,6 +103,8 @@ test("التقارير: كل تقرير يعمل بكل صيغة ويلتزم ب
   await ok(b2("GET", `/reports/history?lawyer=${lawyer}`), 404); assert.equal((await ok(b2("GET", "/reports/payroll"))).total, 0); assert.equal((await ok(admin("GET", "/reports/payroll?month=2026-03-01"))).totals[0].sums.amount, 2893); await ok(admin("GET", "/reports/liabilities?branch=1"));
   const x = await admin("GET", "/reports/payroll?format=xlsx"), wb = new ExcelJS.Workbook(); await wb.xlsx.load(x.raw as any); assert.equal(wb.worksheets[0].rowCount, 7);
   const pdf = await admin("GET", "/reports/payroll?format=pdf"); assert.equal(pdf.status, 200, JSON.stringify(pdf.body)); assert.equal(pdf.raw.subarray(0, 4).toString(), "%PDF");
+  // توقف Chromium لا يعطّل التقارير: يُشغَّل من جديد
+  execFileSync("pkill", ["-KILL", "-P", String(process.pid), "-f", "chrom"]); await new Promise((r) => setTimeout(r, 500)); assert.equal((await admin("GET", "/reports/payroll?format=pdf")).status, 200);
 });
 test("استيراد Excel: معاينة، أخطاء واضحة، ثم تنفيذ مرة واحدة", async () => {
   const wb = new ExcelJS.Workbook(), ws = wb.addWorksheet("فرع حمص"); ws.addRow(["كشف المتقاعدين"]);

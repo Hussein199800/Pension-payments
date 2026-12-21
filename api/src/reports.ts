@@ -57,7 +57,7 @@ const totals = (r: Report, rows: any[]) => { const m = r.cols.filter((c) => c.f 
 let browser: Promise<Browser> | null = null;
 export const closeBrowser = async () => { await (await browser)?.close(); browser = null; };
 async function pdf(html: string) {
-  browser ??= chromium.launch({ executablePath: config.chromium, args: ["--no-sandbox"] }).catch((e) => { browser = null; throw e; });
+  browser ??= chromium.launch({ executablePath: config.chromium, args: ["--no-sandbox"] }).then((b) => { b.on("disconnected", () => { browser = null; }); return b; }).catch((e) => { browser = null; throw e; });
   const c = await (await browser).newContext({ javaScriptEnabled: false, offline: true });
   try {
     const p = await c.newPage(); await p.setContent(html);
@@ -69,7 +69,7 @@ function html(r: Report, rows: any[], sub: string, by: string, head: string[], s
   const css = readFileSync(TOKENS, "utf8").replace(/url\(["']?\.\/fonts\/([\w.-]+)["']?\)/g, (_, f) => `url(data:font/woff2;base64,${readFileSync(new URL(f, FONT_DIR)).toString("base64")})`);
   const logo = readFileSync(new URL("../../design/logo.svg", import.meta.url), "utf8");
   return `<!doctype html><html lang="ar" dir="rtl"><meta charset="utf-8"><style>${css}
-  body{font:11px/1.6 var(--font-body);color:var(--ink);margin:0}header{display:flex;align-items:center;gap:12px;border-bottom:2px solid var(--accent);padding-bottom:8px;margin-bottom:12px}header svg{width:44px;height:44px}
+  body{font:11px/1.6 var(--font-body);color:var(--ink);margin:0}header{display:flex;align-items:center;gap:12px;border-bottom:2px solid var(--gold);padding-bottom:8px;margin-bottom:12px}header svg{width:46px;height:54px}
   h1{font:700 18px var(--font-display);margin:0;color:var(--brand)}table{width:100%;border-collapse:collapse}th{background:var(--brand);color:var(--on-brand);text-align:start;padding:5px 7px}td{padding:4px 7px;border-bottom:1px solid var(--line)}thead{display:table-header-group}tr{break-inside:avoid}.n{direction:ltr;text-align:right;font-variant-numeric:tabular-nums}tfoot{display:table-row-group;font-weight:700}.signs{display:flex;justify-content:space-around;margin-top:28px;break-inside:avoid;text-align:center}.signs p{margin-top:34px}</style>
   <header>${logo}<div style="flex:1">${head.map((h) => `<div>${esc(h)}</div>`).join("")}<h1>${esc(r.title)}</h1><div>${esc(bidi(sub))}</div></div><div>${bidi("تاريخ الإصدار: " + new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Damascus" }).format(new Date()))}<br>أصدره: ${esc(by)}<br>عدد السجلات: ${rows.length}</div></header>
   <table><thead><tr>${r.cols.map((c) => `<th>${c.t}</th>`).join("")}</tr></thead><tbody>${rows.map((x) => `<tr>${r.cols.map((c) => `<td${["money", "date", "month", "num"].includes(c.f ?? "") ? ' class="n"' : ""}>${esc(bidi(show(c, x[c.k])))}</td>`).join("")}</tr>`).join("")}</tbody>

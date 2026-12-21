@@ -1,6 +1,6 @@
 /* هوية المنصة: المصدر الوحيد للألوان والخط والأشكال. تقرؤه الواجهة وتقارير PDF معاً.
-   مستمدة من شعار النقابة: درع بحبر أسود، وشريط العلم الأخضر والأبيض والأسود، ونجوم حمراء.
-   الأحمر للخطر والإيقاف فقط. */
+   القيم الكحلية والذهبية والعاجية والزخرفة والشعار من موقع النقابة الجديد (docs/DESIGN.md).
+   ألوان الحالات (ok/info/warn/bad) إضافة للمنصة. الأحمر للخطر والإيقاف فقط. */
 @font-face { font-family: "Plex Arabic"; font-weight: 400; font-display: swap; src: url("./fonts/arabic-400.woff2") format("woff2"); unicode-range: U+0600-06FF, U+0750-077F, U+08A0-08FF, U+200C-200E, U+FB50-FDFF, U+FE70-FEFC; }
 @font-face { font-family: "Plex Arabic"; font-weight: 600; font-display: swap; src: url("./fonts/arabic-600.woff2") format("woff2"); unicode-range: U+0600-06FF, U+0750-077F, U+08A0-08FF, U+200C-200E, U+FB50-FDFF, U+FE70-FEFC; }
 @font-face { font-family: "Plex Arabic"; font-weight: 700; font-display: swap; src: url("./fonts/arabic-700.woff2") format("woff2"); unicode-range: U+0600-06FF, U+0750-077F, U+08A0-08FF, U+200C-200E, U+FB50-FDFF, U+FE70-FEFC; }
@@ -10,20 +10,21 @@
 :root {
   color-scheme: light;
   --font-body: "Plex Arabic", "Segoe UI", Tahoma, sans-serif; --font-display: var(--font-body);
-  --brand: #16211b; --on-brand: #f4f7f4; --brand-2: #24332b; --on-brand-dim: #a9b8ae;
-  --accent: #0a6b3a; --accent-strong: #07532c; --accent-soft: #e2f0e7; --on-accent: #ffffff;
-  --bg: #f3f5f2; --surface: #ffffff; --surface-2: #f8faf7; --line: #dde3dc; --line-strong: #8a968d;
-  --ink: #18211c; --ink-2: #4c5a51; 
-  --ok: #0a6b3a; --ok-bg: #e2f0e7; --info: #1c5585; --info-bg: #e4eef7; --warn: #855000; --warn-bg: #fcefd6;
-  --bad: #a8182b; --bad-bg: #fae6e8; --mute: #4c5a51; --mute-bg: #e9edE8;
-  --r-s: 8px; --r-m: 12px; --r-l: 18px; --shadow: 0 12px 40px rgb(22 33 27 / .16);
+  --gold: #b59558; --gold-light: #dac59a; --on-gold: #0c0d1f; --pattern: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='67.88' height='67.88'%3E%3Cdefs%3E%3Cpattern id='p' width='48' height='48' patternUnits='userSpaceOnUse' patternTransform='rotate(45)'%3E%3Cpath transform='scale(6)' fill='none' stroke='%23B59558' stroke-width='.34' stroke-linecap='square' d='M-3 0h6M-3-2v4M3-2v4M5 0h6M5-2v4M11-2v4M-3 8h6M-3 6v4M3 6v4M5 8h6M5 6v4M11 6v4M1 4h6M1 2v4M7 2v4M4-3v6M2-3h4M2 3h4M4 5v6M2 5h4M2 11h4M0 1v6M-2 1h4M-2 7h4M8 1v6M6 1h4M6 7h4'/%3E%3C/pattern%3E%3C/defs%3E%3Crect width='100%25' height='100%25' fill='url(%23p)'/%3E%3C/svg%3E");
+  --brand: #0c0d1f; --on-brand: #f2eadd; --brand-2: #2c3252; --on-brand-dim: #b9b3ab;
+  --accent: #1e2339; --accent-strong: #2c3252; --accent-soft: #f2eadd; --on-accent: #ffffff;
+  --bg: #faf7f1; --surface: #ffffff; --surface-2: #fcfaf6; --line: #e5ded1; --line-strong: #948a78;
+  --ink: #0c0d1f; --ink-2: #55566a;
+  --ok: #0a6b3a; --ok-bg: #e2f0e7; --info: #1c5585; --info-bg: #e4eef7; --warn: #8f4a00; --warn-bg: #fdebd3;
+  --bad: #a8182b; --bad-bg: #fae6e8; --mute: #55566a; --mute-bg: #efeae0;
+  --r-s: 2px; --r-m: 3px; --r-l: 4px; --shadow: 0 12px 40px rgb(12 13 31 / .18);
 }
 [data-theme="dark"] {
   color-scheme: dark;
-  --brand: #0c130f; --on-brand: #eef3ef; --brand-2: #1b2821; --on-brand-dim: #94a59a;
-  --accent: #5fc48c; --accent-strong: #86d8a9; --accent-soft: #173626; --on-accent: #08160e;
-  --bg: #111915; --surface: #18221c; --surface-2: #1d2922; --line: #2c3a32; --line-strong: #71837a;
-  --ink: #e9efea; --ink-2: #adbbb2;
-  --ok: #7ad3a1; --ok-bg: #173626; --info: #92c4ee; --info-bg: #17304a; --warn: #f0bd68; --warn-bg: #3d2d10;
-  --bad: #ff9ba6; --bad-bg: #451a21; --mute: #adbbb2; --mute-bg: #28352e; --shadow: 0 12px 40px rgb(0 0 0 / .5);
+  --brand: #080914; --on-brand: #f2eadd; --brand-2: #1e2339; --on-brand-dim: #aaa59e;
+  --accent: #dac59a; --accent-strong: #e8d9b8; --accent-soft: #35301f; --on-accent: #0c0d1f;
+  --bg: #0c0d1f; --surface: #161a2c; --surface-2: #1c2136; --line: #2c3252; --line-strong: #7a80a0;
+  --ink: #f2eadd; --ink-2: #b7b5bb;
+  --ok: #7ad3a1; --ok-bg: #173626; --info: #92c4ee; --info-bg: #17304a; --warn: #f3b06a; --warn-bg: #42290f;
+  --bad: #ff9ba6; --bad-bg: #451a21; --mute: #b7b5bb; --mute-bg: #262b45; --shadow: 0 12px 40px rgb(0 0 0 / .5);
 }
