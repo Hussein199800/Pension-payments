@@ -3,7 +3,7 @@ import { z } from "zod";
 import { bad, HttpError, notFound, type Q } from "./db.ts";
 import { requestDocs } from "./files.ts";
 import { can, must, notify, paging, route, Where, zDate, zId, zOpt, zOptDate, zText, type User } from "./http.ts";
-import { ageAt, amountsFrom, computeCase, loadValues, type Basis } from "./calc.ts";
+import { ageAt, amountsFrom, computeCase, loadValues, lumpSum, type Basis } from "./calc.ts";
 import { legalChecks } from "./legal.ts";
 import { today } from "./payroll.ts";
 import { esc, sendPdf, sheet } from "./reports.ts";
@@ -25,7 +25,7 @@ export const ACTIONS: Record<string, Action> = {
 const zAction = z.object({
   action: z.enum(Object.keys(ACTIONS) as [string, ...string[]]), note: zOpt(2000), types: z.array(zId).default([]),
   calc: z.object({
-    type: z.enum(["ordinary", "health"]), service_start: zDate, service_end: zDate, master_date: zOptDate, still_trainee: z.boolean().default(false),
+    type: z.enum(["ordinary", "health", "lump"]), service_start: zDate, service_end: zDate, master_date: zOptDate, still_trainee: z.boolean().default(false),
     exclusions: z.array(z.object({ from: zDate, to: zDate, reason: zText(200) })).max(30).default([]),
     review_date: zOptDate, appeal_waived: z.boolean().default(false), medical_date: zOptDate, occupational: z.boolean().default(false),
   }).nullish(),
@@ -39,8 +39,14 @@ export const missingDocs = (q: Q, lawyerId: number, accepted: boolean) => q<{ id
 async function calculate(q: Q, a: any, b: z.infer<typeof zAction>) {
   const c = b.calc ?? bad("أدخل بيانات الاحتساب");
   const [l] = await q("SELECT birth_date FROM lawyers WHERE id=$1", [a.lawyer_id]);
+  if (c.type === "lump") {
+    const X = lumpSum(c, l.birth_date, c.service_end, await loadValues(q));
+    return { years: X.years, amount: X.amount, currency: X.currency, start: null,
+      details: { input: c, label: "تعويض لمرة واحدة", net: X.net, service_steps: X.steps, years_text: X.text, steps: [], legal: legalChecks("lump", X.net, ageAt(l.birth_date, c.service_end)), warnings: X.warnings, full_value: X.full, suggested_start: null } };
+  }
   const R = computeCase({ type: c.type, birthDate: l.birth_date, retirementDate: c.service_end, medicalDate: c.medical_date, occupational: c.occupational, reviewDate: c.review_date, appealWaived: c.appeal_waived,
     service: { mode: "dates", start: c.service_start, end: c.service_end, masterDate: c.master_date, stillTrainee: c.still_trainee, exclusions: c.exclusions } }, await loadValues(q));
+  if (c.type === "ordinary" && R.service.net.y < 15 && (ageAt(l.birth_date, c.service_end) ?? 0) >= 60) bad("أتم الستين ولم يكمل 15 سنة ممارسة، فيستحق تعويضاً لمرة واحدة لا معاشاً شهرياً (المادة 19). اختر نوع «تعويض لمرة واحدة»");
   const amount = Number(R.baseStart.amount); if (!(amount > 0)) bad("ناتج الاحتساب صفر؛ راجع المدد المدخلة");
   return { years: R.years.years, amount, currency: R.currency, start: R.startDate,
     details: { input: c, label: R.label, net: R.service.net, service_steps: R.service.steps, years_text: R.years.text, category: R.baseStart.category, steps: R.baseStart.steps, basis: R.basis, legal: legalChecks(c.type, R.service.net, ageAt(l.birth_date, c.service_end)), warnings: R.warnings, full_value: R.Pstart, suggested_start: R.startDate } };
@@ -86,14 +92,22 @@ async function act(q: Q, u: User, id: number, b: z.infer<typeof zAction>) {
   if (b.action === "entitle") {
     if (!b.entitlement_start) bad("تاريخ بدء الاستحقاق مطلوب");
     set.entitlement_start = b.entitlement_start;
+    const i = a.calc_details.input;
+    await q("UPDATE lawyers SET decision_number=$2, decision_date=$3, enrolled_on=$4, master_on=coalesce($5,master_on), retired_on=$6, updated_at=now() WHERE id=$1", [a.lawyer_id, a.decision_number, a.decision_date, i.service_start, i.master_date ?? null, i.service_end]);
+    if (a.calc_type === "lump") {
+      // دفعة واحدة بلا معاش شهري: القرار معتمد أصلاً، ويبقى تأكيد الصرف وحده
+      const [g] = await q("INSERT INTO aid_grants(lawyer_id,kind,status,amount,currency,details,calculated_by,approved_by,approved_at,decision_number,decision_date) VALUES ($1,'lump','approved',$2,$3,$4,$5,$6,now(),$7,$8) RETURNING id",
+        [a.lawyer_id, a.calc_amount, a.calc_currency, JSON.stringify({ steps: [...a.calc_details.service_steps, a.calc_details.years_text], warnings: a.calc_details.warnings, full_value: a.calc_details.full_value, net: a.calc_details.net }), a.calculated_by, a.approved_by, a.decision_number, a.decision_date]);
+      await q("INSERT INTO aid_payees(grant_id,full_name,amount) SELECT $1, full_name, $3 FROM lawyers WHERE id=$2", [g.id, a.lawyer_id, a.calc_amount]);
+      await tell(["lawyer", "branch"], "entitlement", "سُجّل استحقاق التعويض", "تعويض يُصرف مرة واحدة. سيصلك إشعار عند الصرف الفعلي.");
+    } else {
     const basis: Basis = { type: a.calc_type, years: a.calc_years, net: a.calc_details.net, occupational: a.calc_details.input.occupational };
     const [p] = await q("INSERT INTO pensions(lawyer_id,application_id,start_on,basis) VALUES ($1,$2,$3,$4) RETURNING id", [a.lawyer_id, id, b.entitlement_start, JSON.stringify(basis)]);
     // قيمة البدء ثم كل زيادة عامة لاحقة، كما يفعل جدول الاستحقاق في الحاسبة
     for (const x of amountsFrom(await loadValues(q), basis, b.entitlement_start!))
       await q("INSERT INTO pension_amounts(pension_id,amount,currency,effective_from,reason,decision_ref,created_by) VALUES ($1,$2,$3,$4,$5,$6,$7)", [p.id, x.amount, x.currency, x.from, x.first ? "القيمة المعتمدة عند التقاعد" : "تعديل قيمة المعاش الكامل", x.first ? a.decision_number : x.ref, u.id]);
-    const i = a.calc_details.input;
-    await q("UPDATE lawyers SET decision_number=$2, decision_date=$3, enrolled_on=$4, master_on=coalesce($5,master_on), retired_on=$6, updated_at=now() WHERE id=$1", [a.lawyer_id, a.decision_number, a.decision_date, i.service_start, i.master_date ?? null, i.service_end]);
     await tell(["lawyer", "branch"], "entitlement", "سُجّل بدء استحقاق الراتب", `يبدأ استحقاق راتبك التقاعدي بتاريخ ${b.entitlement_start}.`);
+    }
   }
   if (b.action === "reject") {
     if (!note) bad("سبب الرفض مطلوب");

@@ -15,5 +15,5 @@ export const HEIR_STOP: Record<string, string> = { married: "زواج", hasIncom
 export const PAYOUT: Record<string, string> = { bank: "حساب مصرفي", post: "السورية للبريد أو خدمة حوالات", branch: "مقر الفرع", other: "طريقة أخرى" };
 /** صلات كتاب التخصيص أوسع من صلات المعاش: الأشقاء والأقارب حتى الدرجة الرابعة */
 export const AID_RELATION: Record<string, string> = { ...RELATION, brother: "أخ", other: "قريب حتى الدرجة الرابعة" };
-export const AID_KIND: Record<string, string> = { retirement: "معونة تقاعد", death: "معونة وفاة" };
+export const AID_KIND: Record<string, string> = { retirement: "معونة تقاعد", death: "معونة وفاة", lump: "تعويض لمرة واحدة" };
 export const AID_STATUS: Record<string, string> = { calculated: "محتسبة وتنتظر الاعتماد", approved: "معتمدة ولم تُصرف", part: "صُرف بعضها", paid: "صُرفت", cancelled: "ملغاة" };

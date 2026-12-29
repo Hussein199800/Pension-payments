@@ -2,9 +2,10 @@ import type { FastifyInstance } from "fastify";
 import { z } from "zod";
 import { bad, HttpError, notFound, type Q } from "./db.ts";
 import { can, must, notify, paging, route, Where, zDate, zId, zOpt, zOptDate, zText, type User } from "./http.ts";
-import { amountsFrom, computeCase, heirCaseOf, heirTerm, loadValues, type Basis, type HeirBasis } from "./calc.ts";
+import { amountFor, amountsFrom, computeCase, heirCaseOf, heirTerm, loadValues, nextDay, type Basis, type HeirBasis } from "./calc.ts";
 import { HEIR_STOP, PAYOUT, RELATION } from "./labels.ts";
-import { HOLD_NOTE, event, today } from "./payroll.ts";
+import { LUMP_DEATH } from "./aids.ts";
+import { rerate, today } from "./payroll.ts";
 import { blindIndex, decText, encText } from "./security.ts";
 
 const zFlag = z.boolean().default(false), keys = <T extends object>(o: T) => Object.keys(o) as [string, ...string[]];
@@ -13,16 +14,17 @@ const zHeir = z.object({
   full_name: zText(150), relation: z.enum(keys(RELATION)), national_id: zNid, birth_date: zOptDate, phone: zOpt(30), notes: zOpt(1000),
   student: zFlag, disabled: zFlag, married: zFlag, has_income: zFlag, remarried: zFlag, dependent: zFlag,
   stop_on: zOptDate, stop_reason: z.preprocess((v) => (v === "" ? null : v), z.enum(keys(HEIR_STOP)).nullable().optional()),
+  half_to: z.array(zId).max(50).nullish(), // أولادها من المتوفى الذين يأخذون نصف معاشها (المادة 30/أ)
 });
-const CONTACT = ["full_name", "phone", "notes"], ELIGIBLE = ["birth_date", "student", "disabled", "married", "has_income", "remarried", "dependent", "stop_on", "stop_reason"];
+const CONTACT = ["full_name", "phone", "notes"], ELIGIBLE = ["birth_date", "student", "disabled", "married", "has_income", "remarried", "dependent", "stop_on", "stop_reason", "half_to"], HALF = ["remarried", "died"];
 const FLAG: Record<string, string> = { married: "married", hasIncome: "has_income", remarried: "remarried" };
-const monthEnd = (d: string) => new Date(Date.parse(d) + 864e5).getUTCDate() === 1;
 const ageOn = (birth: string, on: string) => Number(on.slice(0, 4)) - Number(birth.slice(0, 4)) - (on.slice(5) < birth.slice(5) ? 1 : 0);
 
 function check(h: any) {
   if (h.birth_date && h.birth_date > today()) bad("تاريخ الميلاد في المستقبل");
   if (["son", "daughter"].includes(h.relation) && !h.birth_date) bad("تاريخ الميلاد مطلوب للأولاد");
   if (!h.stop_on !== !h.stop_reason) bad("تاريخ التوقف وسببه يُدخلان معاً");
+  if (h.relation !== "spouse" || !HALF.includes(h.stop_reason)) h.half_to = null; else if (h.half_to) h.half_to = [...new Set<number>(h.half_to)].sort((a, b) => a - b);
   if (!h.stop_reason) return;
   if (h.stop_on > today()) bad("تاريخ التغيّر لا يمكن أن يكون في المستقبل");
   const fits: Record<string, string[]> = { married: ["daughter", "sister"], hasIncome: ["daughter"], remarried: ["spouse"], study: ["son"] };
@@ -34,11 +36,43 @@ const lawyerOf = async (q: Q, id: number) => (await q("SELECT * FROM lawyers WHE
 const deathOf = async (q: Q, lawyer: number) => (await q("SELECT * FROM deaths WHERE lawyer_id=$1 AND status <> 'rejected'", [lawyer]))[0];
 const log = (q: Q, heir: number, u: User, action: string, note: string | null) => q("INSERT INTO heir_events(heir_id,actor_id,action,note) VALUES ($1,$2,$3,$4)", [heir, u.id, action, note]);
 
-/** يلغي غير المصروف بعد آخر شهر مستحق، ويعيد ما صُرف منه زيادة ليُعالجه الموظف. */
-async function cutAfter(q: Q, u: User, pension: number, end: string, why: string) {
-  const rows = await q("SELECT id, status, month, amount, currency FROM payments WHERE pension_id=$1 AND month > $2 AND status <> 'cancelled' ORDER BY month FOR UPDATE", [pension, end]);
-  for (const r of rows.filter((r) => r.status !== "paid")) { await q("UPDATE payments SET status='cancelled', cancel_decision=$2 WHERE id=$1", [r.id, why]); await event(q, [r.id], u.id, r.status, "cancelled", why); }
-  return { cancelled: rows.filter((r) => r.status !== "paid").length, overpaid: rows.filter((r) => r.status === "paid").length };
+const NO_CHILDREN = "حدّد أولادها أو أولاده من المتوفى الذين يتقاضون معاشاً: يُوزّع عليهم نصف المعاش المقطوع (المادة 30/أ). وإن لم يكن له منهم أحد فأكّد ذلك";
+const isChild = (r: any) => ["son", "daughter"].includes(r.relation), still = (r: any, on: string) => r.start_on <= on && (!r.end_on || r.end_on >= on);
+/**
+ * أثر توقف وارث في حصص غيره، يُشتق كل مرة من التواريخ المسجلة فيرجع عنه التصحيح تلقائياً:
+ * نصف معاش الزوج أو الزوجة لأولاده الذين يتقاضون معاشاً (المادة 30/أ)، وجزء أحد الوالدين أو الأخوات لشركائه في الحصة (المادة 34).
+ * سجل القيم إضافة فقط: يُضاف الفرق إلى كل قيمة سارية منذ يوم التغيّر، فتبقى التعديلات اللاحقة عليها.
+ */
+async function recast(q: Q, u: User, lawyer: number, ref: string) {
+  const all = await q("SELECT p.id, p.basis, p.status, p.start_on, p.end_on, h.id heir, h.full_name, h.relation, h.stop_reason, h.half_to FROM pensions p JOIN heirs h ON h.id=p.heir_id WHERE p.lawyer_id=$1 AND p.kind='heir' ORDER BY p.id FOR UPDATE OF p", [lawyer]), rows = all.filter((r) => r.basis?.type === "heirs"), values = await loadValues(q);
+  const plus = new Map<number, HeirBasis["plus"]>(), split = new Map<number, HeirBasis["split"]>(), push = (m: Map<number, any>, r: any, x: any) => m.set(r.id, [...(m.get(r.id) ?? []), x]);
+  for (const x of rows.filter((r) => r.end_on)) {
+    const on = nextDay(x.end_on);
+    if (x.relation === "spouse" && HALF.includes(x.stop_reason)) { const kids = rows.filter((r) => isChild(r) && x.half_to?.includes(r.heir) && still(r, on)); for (const k of kids) push(plus, k, { on, of: x.basis.idx, n: kids.length }); }
+  }
+  for (const key of ["parents", "sisters"]) {
+    const g = rows.filter((r) => r.basis.shares.groups.some((z: any) => z.key === key && z.members.some((m: any) => m.idx === r.basis.idx)));
+    for (const on of [...new Set(g.filter((r) => r.end_on).map((r) => nextDay(r.end_on)))].sort()) { const rest = g.filter((r) => still(r, on)); for (const r of rest) push(split, r, { on, n: rest.length }); }
+  }
+  const out = { moved: [] as string[], cancelled: 0, adjusted: 0, overpaid: 0 };
+  for (const r of rows.filter((r) => r.status !== "cancelled")) {
+    const old: HeirBasis = r.basis, now: HeirBasis = { type: "heirs", base: old.base, shares: old.shares, idx: old.idx, ...(plus.has(r.id) && { plus: plus.get(r.id)!.sort((a, b) => (a.on < b.on ? -1 : 1)) }), ...(split.has(r.id) && { split: split.get(r.id) }) };
+    const sig = (b: HeirBasis) => JSON.stringify([(b.plus ?? []).map((x) => [x.on, x.of, x.n]), (b.split ?? []).map((x) => [x.on, x.n])]); if (sig(old) === sig(now)) continue;
+    const have = await q("SELECT DISTINCT ON (effective_from) effective_from d, amount::float8 a, currency c FROM pension_amounts WHERE pension_id=$1 ORDER BY effective_from, id DESC", [r.id]), last = values.at(-1)!;
+    const changes = [...(old.plus ?? []), ...(old.split ?? []), ...(now.plus ?? []), ...(now.split ?? [])].map((x) => x.on), days = [...new Set([...have.map((x) => x.d as string), ...changes])].sort();
+    if (last.from > r.start_on && last.from <= changes.sort().at(-1)! && have.at(-1)!.d < last.from) bad(`طبّق قيمة المعاش الكامل النافذة من ${last.from} من الإعدادات أولاً، ثم سجّل هذا التغيّر`);
+    await q("UPDATE pensions SET basis=$2 WHERE id=$1", [r.id, JSON.stringify(now)]); let from: string | null = null, up = false;
+    for (const d of days) {
+      const v = values.filter((x) => x.from <= d).at(-1)!.value, delta = amountFor(now, v, d) - amountFor(old, v, d); if (!delta) continue;
+      const cur = have.filter((x) => x.d <= d).at(-1)!, amount = Math.round((cur.a + delta) * 100) / 100; from ??= d; up = delta > 0;
+      if (amount <= 0) bad(`ناتج حصة ${r.full_name} بعد التصحيح ليس موجباً. راجع التعديلات اليدوية على قيمتها أولاً`);
+      await q("INSERT INTO pension_amounts(pension_id,amount,currency,effective_from,reason,decision_ref,created_by) VALUES ($1,$2,$3,$4,$5,$6,$7)", [r.id, amount, cur.c, d, up ? (now.plus?.length && isChild(r) ? "نصف معاش الزوج أو الزوجة المقطوع (المادة 30)" : "جزء الشريك المقطوع من الحصة نفسها (المادة 34)") : "تصحيح جزء منقول من وارث آخر", ref, u.id]);
+    }
+    if (!from) continue;
+    await log(q, r.heir, u, up ? "زيادة حصته بجزء منقول" : "تصحيح جزء منقول", ref); out.moved.push(r.full_name);
+    const x = await rerate(q, u.id, r.id, from, up ? `تغيّرت حصته اعتباراً من ${from}` : `تصحيح حصته اعتباراً من ${from}`); out.cancelled += x.cancelled; out.adjusted += x.adjusted; out.overpaid += x.overpaid;
+  }
+  return out;
 }
 
 export async function heirs(app: FastifyInstance) {
@@ -61,18 +95,15 @@ export async function heirs(app: FastifyInstance) {
   route(app, "POST", "/deaths/:id/confirm", "deaths.confirm", async ({ q, u, id, body }) => {
     const d = await pending(q, id), why = `وفاة صاحب المعاش بتاريخ ${d.died_on}`;
     if ((await q("SELECT 1 FROM applications WHERE lawyer_id=$1 AND status='approved'", [d.lawyer_id])).length) bad("قرار تقاعده معتمد ولم يُسجّل بدء استحقاقه. سجّله من الطلب أولاً، ثم وثّق الوفاة");
-    const [p] = await q("SELECT * FROM pensions WHERE lawyer_id=$1 AND kind='own' FOR UPDATE", [d.lawyer_id]); let out = { cancelled: 0, overpaid: 0 };
+    const [p] = await q("SELECT * FROM pensions WHERE lawyer_id=$1 AND kind='own' FOR UPDATE", [d.lawyer_id]); let out = { cancelled: 0, adjusted: 0, overpaid: 0 };
     await q("UPDATE deaths SET status='confirmed', certificate_ref=$2, decided_by=$3, decided_at=now() WHERE id=$1", [id, body.certificate_ref, u.id]);
     if (p && p.status !== "cancelled") {
       if (d.died_on < p.start_on) bad(`تاريخ الوفاة يسبق بدء استحقاق المعاش (${p.start_on})؛ راجع البيانات أولاً`);
       const listed = await q("SELECT 1 FROM payments WHERE pension_id=$1 AND status='listed' AND month >= date_trunc('month',$2::date)", [p.id, d.died_on]);
       if (listed.length && !body.listed_unpaid) throw new HttpError(409, "له راتب مدرج في قائمة صرف عن شهر الوفاة أو بعده. إن صُرف فعلاً فأكّد صرفه أولاً، وإلا فأكّد أنه لم يُصرف");
       await q("UPDATE pensions SET end_on=$2, end_reason=$3 WHERE id=$1", [p.id, d.died_on, why]);
-      // شهر الوفاة: كامل أم حتى يومها؟ لم يُجب المختص بعد، فيبقى معلّقاً ولا يُحسب بالتخمين
-      for (const r of await q("SELECT id, status FROM payments WHERE pension_id=$1 AND month = date_trunc('month',$2::date) AND status IN ('due','approved','listed','suspended') FOR UPDATE", [p.id, d.died_on])) {
-        await q("UPDATE payments SET status='suspended', notes=$2 WHERE id=$1", [r.id, HOLD_NOTE]); if (r.status !== "suspended") await event(q, [r.id], u.id, r.status, "suspended", HOLD_NOTE);
-      }
-      out = await cutAfter(q, u, p.id, d.died_on, why);
+      // شهر الوفاة يُستحق حتى يومها، والورثة من اليوم التالي (جواب المختص 2026-12-29)
+      out = await rerate(q, u.id, p.id, d.died_on, why);
     }
     await q("UPDATE users SET active=false WHERE lawyer_id=$1", [d.lawyer_id]);
     await q("UPDATE sessions SET revoked_at=now() WHERE revoked_at IS NULL AND user_id IN (SELECT id FROM users WHERE lawyer_id=$1)", [d.lawyer_id]);
@@ -96,16 +127,17 @@ export async function heirs(app: FastifyInstance) {
     const [own] = await q("SELECT id, basis, start_on, status, amount, currency FROM pensions_v WHERE lawyer_id=$1 AND kind='own'", [id]);
     const list = await q("SELECT * FROM heirs WHERE lawyer_id=$1 ORDER BY id", [id]);
     const pensions = await q(`SELECT p.*, (SELECT row_to_json(m) FROM (SELECT method, provider, recipient, account_last4, created_at FROM payout_methods m WHERE m.pension_id=p.id ORDER BY id DESC LIMIT 1) m) payout FROM pensions_v p WHERE lawyer_id=$1 AND kind='heir' ORDER BY id`, [id]);
-    const payments = await q("SELECT id, pension_id, month, amount, currency, status, display_status, pay_by, approved_at, listed_at, paid_on, paid_ref, notes, cancel_decision FROM payments_v WHERE lawyer_id=$1 AND kind='heir' ORDER BY month DESC, id", [id]);
+    const payments = await q("SELECT id, pension_id, month, amount, currency, diff, status, display_status, pay_by, approved_at, listed_at, paid_on, paid_ref, notes, cancel_decision FROM payments_v WHERE lawyer_id=$1 AND kind='heir' ORDER BY month DESC, id", [id]);
     const events = await q("SELECT e.*, h.full_name heir, u.full_name actor FROM heir_events e JOIN heirs h ON h.id=e.heir_id LEFT JOIN users u ON u.id=e.actor_id WHERE h.lawyer_id=$1 ORDER BY e.id", [id]);
     const review = await q("SELECT r.heir_id, r.year, r.note, r.reviewed_at FROM heir_reviews r JOIN heirs h ON h.id=r.heir_id WHERE h.lawyer_id=$1 ORDER BY r.year DESC", [id]);
     return {
       death, rejected: deaths.filter((d) => d.status === "rejected"), case: c ?? null, own: own ?? null, events,
       heirs: list.map(({ national_id_enc, national_id_hash, ...h }) => ({ ...h, national_id: national_id_enc ? decText(national_id_enc) : null, reviews: review.filter((r) => r.heir_id === h.id) })),
       pensions: pensions.map((p) => ({ ...p, basis: undefined, payments: payments.filter((x) => x.pension_id === p.id) })),
-      death_month: death ? (await q("SELECT status FROM payments WHERE pension_id=$1 AND month = date_trunc('month',$2::date) AND status <> 'cancelled'", [own?.id ?? null, death.died_on]))[0]?.status ?? null : null,
-      unpaid_before: death && own ? await q("SELECT month, amount, currency, display_status FROM payments_v WHERE lawyer_id=$1 AND kind='own' AND month < date_trunc('month',$2::date) AND status NOT IN ('paid','cancelled') ORDER BY month", [id, death.died_on]) : [],
-      overpaid: await q(`SELECT x.month, x.amount, x.currency, x.paid_on, x.heir_name FROM payments_v x JOIN pensions p ON p.id=x.pension_id WHERE x.lawyer_id=$1 AND x.status='paid' AND x.month > coalesce(p.end_on, (SELECT d.died_on FROM deaths d WHERE d.lawyer_id=x.lawyer_id AND d.status='reported' AND p.kind='own')) ORDER BY x.month`, [id]),
+      unpaid_before: death && own ? await q("SELECT month, amount, currency, display_status FROM payments_v WHERE lawyer_id=$1 AND kind='own' AND month <= $2::date AND status NOT IN ('paid','cancelled') ORDER BY month", [id, death.died_on]) : [],
+      // الزيادة المصروفة: كامل الشهر بعد انتهاء الاستحقاق، وفرق الأيام في شهر انتهائه
+      overpaid: await q(`SELECT z.* FROM (SELECT x.month, x.currency, x.heir_name, sum(x.amount) paid, sum(x.amount) - coalesce((SELECT d.amount FROM month_due(x.pension_id, x.month, (SELECT d.died_on FROM deaths d WHERE d.lawyer_id=$1 AND d.status='reported' AND x.kind='own')) d), 0) amount
+        FROM payments_v x JOIN pensions p ON p.id=x.pension_id WHERE x.lawyer_id=$1 AND x.status='paid' AND (x.kind='heir' OR x.month >= date_trunc('month', coalesce(p.end_on, (SELECT d.died_on FROM deaths d WHERE d.lawyer_id=$1 AND d.status='reported')))) GROUP BY x.pension_id, x.month, x.currency, x.heir_name, x.kind) z WHERE z.amount > 0 ORDER BY z.month`, [id]),
     };
   });
   route(app, "POST", "/lawyers/:id/heirs", "lawyers.edit", async ({ q, u, id, body: b }) => {
@@ -120,7 +152,7 @@ export async function heirs(app: FastifyInstance) {
     const n = { ...h, ...b }, old = FLAG[h.stop_reason];
     if (old && n.stop_reason !== h.stop_reason && !(old in b)) n[old] = false; // تصحيح: يُلغى أثر السبب السابق
     check(n);
-    const changed = ["relation", ...ELIGIBLE].filter((k) => (n[k] ?? null) !== h[k]);
+    const changed = ["relation", ...ELIGIBLE].filter((k) => JSON.stringify(n[k] ?? null) !== JSON.stringify(h[k]));
     const [p] = await q("SELECT * FROM pensions WHERE heir_id=$1 FOR UPDATE", [id]), [c] = await q("SELECT status FROM heir_cases WHERE lawyer_id=$1", [h.lawyer_id]);
     if (c?.status === "approved" && changed.length) {
       must(u, "heirs.review"); if (!b.note) bad("اذكر سبب التعديل وسنده");
@@ -132,15 +164,20 @@ export async function heirs(app: FastifyInstance) {
     await q(`UPDATE heirs SET ${sql.join()} WHERE id=$1`, args);
     if (changed.length || b.note) await log(q, id, u, n.stop_on !== h.stop_on && n.stop_on ? `تغيّر: ${HEIR_STOP[n.stop_reason]} بتاريخ ${n.stop_on}` : "تعديل البيانات", b.note ?? null);
     if (!p || !changed.length || p.status === "cancelled") return { ok: true };
-    // آخر استحقاق يعيد المحرّك تحديده؛ وحصص الباقين لا تتغير
+    // آخر استحقاق يعيد المحرّك تحديده، ثم أثره في رواتبه وفي حصص شركائه وأولاده
     const t = heirTerm(n, p.start_on); if (!t.eligible) bad(`بهذه البيانات لا يستحق منذ البداية (${t.reason}) وهذا يخالف القرار المعتمد. سجّل تاريخ التغيّر بدلاً من ذلك`);
-    if (t.end_on === p.end_on) return { end_on: p.end_on, cancelled: 0, overpaid: 0 };
-    // شهر انتهى الاستحقاق في أثنائه يبقى معلّقاً: لم يحدد المختص بعد هل يُصرف كاملاً. وعند تصحيح التاريخ يُفك ما عُلّق
-    for (const r of await q("SELECT id FROM payments WHERE pension_id=$1 AND status='suspended' AND notes=$2 FOR UPDATE", [p.id, HOLD_NOTE])) if (p.status === "suspended") await q("UPDATE payments SET notes=NULL WHERE id=$1", [r.id]); else { await q("UPDATE payments SET status='due', notes=NULL, list_id=NULL, listed_at=NULL, payout_id=NULL, approved_by=NULL, approved_at=NULL WHERE id=$1", [r.id]); await event(q, [r.id], u.id, "suspended", "due", "تصحيح آخر يوم استحقاق"); }
-    if (t.end_on && !monthEnd(t.end_on)) for (const r of await q("SELECT id, status FROM payments WHERE pension_id=$1 AND month = date_trunc('month',$2::date) AND status IN ('due','approved','listed','suspended') FOR UPDATE", [p.id, t.end_on])) { await q("UPDATE payments SET status='suspended', notes=$2 WHERE id=$1", [r.id, HOLD_NOTE]); if (r.status !== "suspended") await event(q, [r.id], u.id, r.status, "suspended", HOLD_NOTE); }
-    await q("UPDATE pensions SET end_on=$2, end_reason=$3 WHERE id=$1", [p.id, t.end_on, t.end_reason]);
-    await notify(q, h.lawyer_id, ["branch"], "heir_term", `استحقاق الوارث ${n.full_name}`, t.end_on ? `آخر يوم استحقاق ${t.end_on}. ${t.end_reason}` : "الاستحقاق مستمر.", `/lawyers/${h.lawyer_id}?tab=heirs`);
-    return { end_on: t.end_on, ...(t.end_on ? await cutAfter(q, u, p.id, t.end_on, `انتهى استحقاق الوارث: ${t.end_reason}`) : { cancelled: 0, overpaid: 0 }) };
+    if (t.end_on && n.relation === "spouse" && HALF.includes(n.stop_reason)) {
+      const on = nextDay(t.end_on), kids = (await q("SELECT p.heir_id, p.start_on, p.end_on, h.relation FROM pensions p JOIN heirs h ON h.id=p.heir_id WHERE p.lawyer_id=$1 AND p.status <> 'cancelled'", [h.lawyer_id])).filter((r) => isChild(r) && still(r, on)).map((r) => r.heir_id);
+      if (kids.length && !n.half_to) bad(NO_CHILDREN); if (n.half_to?.some((k: number) => !kids.includes(k))) bad("بعض من اخترتهم لم يكونوا أولاداً يتقاضون معاشاً بتاريخ القطع");
+    }
+    let out = { cancelled: 0, adjusted: 0, overpaid: 0 };
+    if (t.end_on !== p.end_on) {
+      await q("UPDATE pensions SET end_on=$2, end_reason=$3 WHERE id=$1", [p.id, t.end_on, t.end_reason]);
+      await notify(q, h.lawyer_id, ["branch"], "heir_term", `استحقاق الوارث ${n.full_name}`, t.end_on ? `آخر يوم استحقاق ${t.end_on}. ${t.end_reason}` : "الاستحقاق مستمر.", `/lawyers/${h.lawyer_id}?tab=heirs`);
+      out = await rerate(q, u.id, p.id, [t.end_on, p.end_on].filter(Boolean).sort()[0], t.end_on ? `انتهى استحقاق الوارث: ${t.end_reason}` : "تصحيح آخر يوم استحقاق");
+    }
+    const m = await recast(q, u, h.lawyer_id, `${n.full_name}: ${b.note}`);
+    return { end_on: t.end_on, moved: m.moved, cancelled: out.cancelled + m.cancelled, adjusted: out.adjusted + m.adjusted, overpaid: out.overpaid + m.overpaid };
   }, zHeir.partial().extend({ note: zOpt(1000), ...Object.fromEntries(["student", "disabled", "married", "has_income", "remarried", "dependent"].map((k) => [k, z.boolean().optional()])) }));
   route(app, "POST", "/heirs/:id/remove", "lawyers.edit", async ({ q, u, id, body }) => {
     const [h] = await q("SELECT h.*, c.status c FROM heirs h LEFT JOIN heir_cases c ON c.lawyer_id=h.lawyer_id WHERE h.id=$1", [id]); if (!h) return notFound();
@@ -153,6 +190,8 @@ export async function heirs(app: FastifyInstance) {
     await lawyerOf(q, id); const d = await deathOf(q, id), values = await loadValues(q), warnings: string[] = [], steps: string[] = [];
     if (d?.status !== "confirmed") bad("وثّق الوفاة أولاً");
     const list = await q("SELECT * FROM heirs WHERE lawyer_id=$1 AND removed_at IS NULL ORDER BY id", [id]); if (!list.length) bad("أضف الورثة أولاً");
+    if (list.some((h) => h.relation === "spouse" && HALF.includes(h.stop_reason) && !h.half_to) && list.some(isChild)) bad(NO_CHILDREN);
+    if ((await q("SELECT 1 FROM aid_grants WHERE lawyer_id=$1 AND kind='lump' AND status <> 'cancelled'", [id])).length) bad(LUMP_DEATH);
     const [own] = await q("SELECT * FROM pensions_v WHERE lawyer_id=$1 AND kind='own' AND status <> 'cancelled'", [id]);
     let base: Basis, label = "معاش ورثة محامٍ متقاعد", input: any = null;
     if (own?.basis) { base = own.basis; steps.push(`يوزَّع معاش المحامي المتقاعد نفسه: ${base.type === "health" ? "تقاعد صحي" : `تقاعد عادي عن ${base.years} سنة`}.`); }
@@ -184,6 +223,7 @@ export async function heirs(app: FastifyInstance) {
       for (const x of amounts) await q("INSERT INTO pension_amounts(pension_id,amount,currency,effective_from,reason,decision_ref,created_by) VALUES ($1,$2,$3,$4,$5,$6,$7)", [p.id, x.amount, x.currency, x.from, x.first ? "حصة الوارث المعتمدة" : "تعديل قيمة المعاش الكامل", x.first ? body.decision_number : x.ref, u.id]);
       await log(q, r.heir_id, u, "اعتماد معاش الوارث", `القرار ${body.decision_number}`);
     }
+    await recast(q, u, id, `القرار ${body.decision_number}`); // من توقف بين الوفاة والاعتماد
     await q("UPDATE heir_cases SET status='approved', approved_by=$2, approved_at=now(), decision_number=$3, decision_date=$4 WHERE id=$1", [c.id, u.id, body.decision_number, body.decision_date]);
     await notify(q, id, ["branch"], "heirs_approved", "اعتُمد معاش الورثة", `القرار ${body.decision_number}. الاعتماد لا يعني الصرف.`, `/lawyers/${id}?tab=heirs`);
     return { heirs: ok.length };

@@ -15,17 +15,18 @@ await ok(admin, "POST", "/settings", { late_application_days: 14, report_signatu
 const up = async (c: Client, l: number, t: number) => (await ok(c, "POST", `/lawyers/${l}/documents`, ...form({ type_id: String(t) }, PDF, "وثيقة-تجريبية.pdf"))).id;
 const now = new Date(), today = new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Damascus" }).format(now), Y = now.getFullYear(), iso = (d: Date) => d.toISOString().slice(0, 10), ago = (n: number) => iso(new Date(+now - n * 864e5));
 let n = 0; const L: { id: number; b: number; pension?: number }[] = [];
-async function lawyer(b: number, start: string, end: string, stage: number) {
+async function lawyer(b: number, start: string, end: string, stage: number, type = "ordinary") {
   n++; const c = br[b], { id } = await ok(c, "POST", "/lawyers", { bar_number: String(1000 + n), branch_id: b, full_name: "محامٍ تجريبي " + n, birth_date: `19${50 + (n % 10)}-0${1 + (n % 9)}-15`, enrolled_on: start, retired_on: end, phone: "0900000000" }); const x: any = { id, b }; L.push(x);
   const a = (await ok(c, "POST", "/applications", { lawyer_id: id, submitted_on: end })).id, act = (w: Client, action: string, o = {}) => ok(w, "POST", `/applications/${a}/act`, { action, ...o });
   if (stage < 1) return; await act(c, "review"); if (stage < 2) return; const docs = [await up(c, id, T[0]), await up(c, id, T[1]), await up(c, id, T[2])]; await act(c, "send"); if (stage < 3) return; await act(calc, "receive"); if (stage < 4) return; await act(calc, "study");
   if (stage === 4.5) { await act(calc, "return", { note: "بيان الخدمة غير واضح، يُرجى إرفاق نسخة مقروءة.", types: [T[2]] }); return; } if (stage < 5) return; for (const d of docs) await ok(calc, "POST", `/documents/${d}/review`, { status: "accepted" });
-  await act(calc, "calculate", { calc: { type: "ordinary", service_start: start, service_end: end, review_date: end, appeal_waived: true } }); if (stage < 6) return; await act(off, "approve", { decision_number: String(200 + n), decision_date: end }); if (stage < 7) return;
-  await act(off, "entitle", { entitlement_start: end }); x.pension = (await sup.query("SELECT id FROM pensions WHERE lawyer_id=$1", [id])).rows[0].id; await raw("UPDATE applications SET created_at=$2 WHERE id=$1", [a, end]);
+  await act(calc, "calculate", { calc: { type, service_start: start, service_end: end, review_date: end, appeal_waived: true } }); if (stage < 6) return; await act(off, "approve", { decision_number: String(200 + n), decision_date: end }); if (stage < 7) return;
+  await act(off, "entitle", { entitlement_start: end }); x.pension = (await sup.query("SELECT id FROM pensions WHERE lawyer_id=$1", [id])).rows[0]?.id; await raw("UPDATE applications SET created_at=$2 WHERE id=$1", [a, end]);
   await raw("UPDATE application_events SET at = $2::timestamptz + (id - (SELECT min(id) FROM application_events WHERE application_id=$1)) * interval '2 days 3 hours' WHERE application_id=$1", [a, end + "T07:00:00Z"]);
 }
 for (let i = 0; i < 46; i++) { const b = 1 + ((i * 5) % 14), y = 1984 + (i % 14); await lawyer(b, `${y}-03-01`, `${Y - 1 - (i % 3)}-0${1 + (i % 6)}-01`, 7); }
 for (const [b, s, d] of [[1, 0, 2], [1, 1, 4], [1, 4.5, 9], [1, 2, 1], [3, 2, 1], [4, 2, 3], [5, 3, 5], [6, 4, 8], [2, 5, 12], [7, 6, 13], [9, 4.5, 20], [8, 1, 3]] as const) { await lawyer(b, "1993-05-01", ago(d + 20), s); await raw("UPDATE applications SET status_since=$2 WHERE lawyer_id=$1", [L.at(-1)!.id, ago(d) + "T08:00:00Z"]); }
+await lawyer(2, "2012-03-01", ago(60), 7, "lump"); await lawyer(4, "2013-01-01", ago(40), 5, "lump");
 // طرق صرف تجريبية، وملفات وفاة في مراحل مختلفة
 const R = L.filter((l) => l.pension); for (const [i, r] of R.entries()) if (i % 9) await ok(calc, "POST", `/pensions/${r.pension}/payout`, i % 4 === 3 ? { method: "post", provider: "السورية للبريد" } : i % 7 === 5 ? { method: "branch" } : { method: "bank", provider: "مصرف تجريبي", account: "00000000" + (1000 + i) });
 let hn = 0; const heir = (l: { id: number; b: number }, relation: string, o = {}) => ok(br[l.b], "POST", `/lawyers/${l.id}/heirs`, { full_name: "وارث تجريبي " + ++hn, relation, ...o });
@@ -39,6 +40,7 @@ for (const [i, m] of months.entries()) {
   await ok(off, "POST", "/payroll/approve", { ids }); const l = await ok(off, "POST", "/payroll/lists", { ids: last ? ids.slice(0, 24) : ids, financial_ref: "FIN-" + m.slice(0, 7) }); if (last) ids = ids.slice(0, 14); await ok(off, "POST", "/payroll/confirm", { ids, paid_on: today, paid_ref: "TR-" + m.slice(0, 7) });
   if (!last) { await raw("UPDATE payments SET paid_on=$2::date-6, approved_at=$2::date-12, listed_at=$2::date-10 WHERE month=$1 AND status='paid'", [m, by]); await raw("UPDATE payment_events e SET at=p.paid_on::timestamptz - CASE to_status WHEN 'paid' THEN interval '-10 hours' WHEN 'listed' THEN interval '4 days' WHEN 'approved' THEN interval '6 days' ELSE interval '15 days' END FROM payments p WHERE p.id=e.payment_id AND p.month=$1 AND p.status='paid'", [m]); }
 }
+{ const h = (await ok(off, "GET", `/lawyers/${R[28].id}/heirs`)).heirs, kids = h.filter((x: any) => ["son", "daughter"].includes(x.relation)).slice(0, 2).map((x: any) => x.id); await ok(off, "PATCH", `/heirs/${h[0].id}`, { stop_on: months.at(-1)!.slice(0, 8) + "02", stop_reason: "remarried", half_to: kids, note: "عقد زواج تجريبي" }); }
 const [me] = (await sup.query("SELECT p.lawyer_id id FROM payments p WHERE status='paid' AND month=$1 AND lawyer_id IN (SELECT id FROM lawyers WHERE branch_id=1) AND lawyer_id <> ALL($2) ORDER BY 1 LIMIT 1", [months.at(-1), [R[28].id]])).rows;
 await dies([R[14], R[42]].find((r) => r.id !== me.id)!, ago(1), 0); await dies(R[20], ago(1), 2); await dies(R[33], ago(2), 1);
 await ok(br[1], "POST", `/lawyers/${L[0].id}/messages`, { kind: "inquiry", body: "راجَعَنا المحامي لتصحيح بياناته، وسنرفع الوثيقة خلال يومين." }); await ok(calc, "POST", `/lawyers/${L[0].id}/messages`, { kind: "reply", body: "بانتظار الوثيقة لإعادة دراسة الملف." });

@@ -17,7 +17,7 @@ test("المحطات: أول يوم تكتمل فيه المدة، لا قبله
   assert.ok(ok(I({ master: "2000-01-01" })).milestones.find((x) => x.label.includes("30 سنة"))!.date > m.date);
 });
 test("لا معاش شهرياً حين لا تتحقق الشروط، والسن المجهول تنبيه", () => {
-  assert.equal(ok(I({ start: "2015-01-01" })).at.ok, false); assert.deepEqual(ok(I({ start: "2015-01-01" })).at.checks[0].refs, ["31-19"]); assert.equal(ok(I({ start: "2005-01-01", birth: "" })).at.ok, false);
+  assert.equal(ok(I({ start: "2015-01-01" })).at.ok, false); assert.deepEqual(ok(I({ start: "2015-01-01" })).at.checks[0].refs, ["31-19"]); { const r = ok(I({ start: "2015-01-01" })); assert.equal(r.at.net.y, 10); assert.equal(r.at.lump, 300000); assert.equal(ok(I()).at.lump, 0); assert.equal(ok(I({ start: "2015-01-01", birth: "1980-01-01" })).at.lump, 0); } assert.equal(ok(I({ start: "2005-01-01", birth: "" })).at.ok, false);
 });
 test("توزيع الأسرة: الحصص والخزانة لا تتجاوز المعاش", () => {
   const f = familyShares(C, 28000, { spouses: 2, children: 2, parents: 1, sisters: 0 }, today); assert.equal(f.shares, 7); assert.deepEqual(f.rows.map((r) => [r.id, r.total, r.each]), [["spouses", 12000, 6000], ["child", 8000, 4000], ["parents", 4000, 4000]]); assert.equal(f.treasury, 4000);

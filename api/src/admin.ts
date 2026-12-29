@@ -83,7 +83,7 @@ export async function admin(app: FastifyInstance) {
     let applied = 0; const skipped: number[] = [];
     for (const p of rows) {
       if (!p.basis) { skipped.push(p.lawyer_id); continue; }
-      await q("INSERT INTO pension_amounts(pension_id,amount,currency,effective_from,reason,decision_ref,created_by) VALUES ($1,$2,$3,$4,'تعديل قيمة المعاش الكامل',$5,$6)", [p.id, amountFor(p.basis, v.value), v.currency, v.from, v.ref, u.id]);
+      await q("INSERT INTO pension_amounts(pension_id,amount,currency,effective_from,reason,decision_ref,created_by) VALUES ($1,$2,$3,$4,'تعديل قيمة المعاش الكامل',$5,$6)", [p.id, amountFor(p.basis, v.value, v.from), v.currency, v.from, v.ref, u.id]);
       await notify(q, p.lawyer_id, ["lawyer"], "amount_changed", "عُدّلت قيمة الراتب", `بموجب ${v.ref}، نافذ من ${v.from}.`, "/portal"); applied++;
     }
     return { applied, skipped: skipped.length };

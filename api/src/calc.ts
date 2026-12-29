@@ -6,19 +6,38 @@ const C = createRequire(import.meta.url)("../engine/calc.cjs");
 export type Value = { id: number; from: string; value: number; currency: string; ref: string };
 export type Basis = { type: "ordinary" | "health"; years: number; net: { y: number; m: number; d: number }; occupational?: boolean };
 export type Shares = { totalShares: number; treasury: number; groups: { key: string; label: string; shares: number; members: { idx: number }[] }[] };
-/** حصة وارث واحد من معاش المورث: الأساس نفسه، ثم التوزيع نفسه من المحرّك. */
-export type HeirBasis = { type: "heirs"; base: Basis; shares: Shares; idx: number };
+/**
+ * حصة وارث واحد من معاش المورث: الأساس نفسه، ثم التوزيع نفسه من المحرّك.
+ * plus: نصف معاش الزوج أو الزوجة «of» موزعاً على n من الأولاد منذ يوم قطعه (المادة 30/أ).
+ * split: حصة الوالدين أو الأخوات على n من الشركاء الباقين منذ يوم توقف غيرهم (المادة 34).
+ */
+export type HeirBasis = { type: "heirs"; base: Basis; shares: Shares; idx: number; plus?: { on: string; of: number; n: number }[]; split?: { on: string; n: number }[] };
 
 /** القيم حسب الفترات؛ إذا تكرر تاريخ النفاذ فالأحدث إدخالاً هو التصحيح. */
 export const loadValues = async (q: Q): Promise<Value[]> =>
   (await q(`SELECT DISTINCT ON (effective_from) id, effective_from "from", full_value::float8 AS value, currency, decision_ref ref FROM pension_values ORDER BY effective_from, id DESC`)) as Value[];
 
 const at = (values: Value[], date: string, what = "للمعاش الكامل") => values.filter((v) => v.from <= date).at(-1) ?? bad(`لا توجد قيمة معتمدة ${what} سارية بتاريخ ${date}. أضفها من الإعدادات`);
-export const amountFor = (b: Basis | HeirBasis, full: number): number => b.type === "heirs" ? C.distribute(amountFor(b.base, full), b.shares).perHeir[b.idx] : (b.type === "ordinary" ? C.ordinaryPension(full, b.years) : C.bracketPension(full, b.net, !!b.occupational, "الحالة الصحية")).amount;
+function heirAmount(b: HeirBasis, full: number, on: string): number {
+  const D = C.distribute(amountFor(b.base, full), b.shares), s = b.split?.filter((x) => x.on <= on).at(-1);
+  return (s ? Math.floor(D.perGroup.find((g: any) => g.idx.includes(b.idx)).amount / s.n) : D.perHeir[b.idx]) + (b.plus ?? []).filter((x) => x.on <= on).reduce((a, x) => a + Math.floor(D.perHeir[x.of] / 2 / x.n), 0);
+}
+/** القيمة الشهرية بتاريخ معيّن؛ التاريخ يؤثر في حصص الورثة وحدها. */
+export const amountFor = (b: Basis | HeirBasis, full: number, on = "9999-12-31"): number => b.type === "heirs" ? heirAmount(b, full, on) : (b.type === "ordinary" ? C.ordinaryPension(full, b.years) : C.bracketPension(full, b.net, !!b.occupational, "الحالة الصحية")).amount;
 
 export function amountsFrom(values: Value[], b: Basis | HeirBasis, start: string) {
   const first = at(values, start);
-  return [{ ...first, from: start, first: true }, ...values.filter((v) => v.from > start).map((v) => ({ ...v, first: false }))].map((v) => ({ from: v.from, first: v.first, currency: v.currency, ref: v.ref, amount: amountFor(b, v.value) }));
+  return [{ ...first, from: start, first: true }, ...values.filter((v) => v.from > start).map((v) => ({ ...v, first: false }))].map((v) => ({ from: v.from, first: v.first, currency: v.currency, ref: v.ref, amount: amountFor(b, v.value, v.from) }));
+}
+/** التعويض لمرة واحدة: المعاش الكامل × سنوات الممارسة التامة (المادة 19، وجواب المختص 2026-12-29). ليس في المحرّك، فهو هنا بنصه. */
+export function lumpSum(service: Parameters<typeof netOf>[0], birth: string | null, on: string, values: Value[]) {
+  if (!values.length) bad("لم تُدخل قيمة المعاش الكامل بعد. أضفها مع سندها من الإعدادات أولاً");
+  if (!birth) bad("تاريخ الميلاد مطلوب في الملف: إتمام الستين شرط في التعويض");
+  const S = netOf(service), age = ageAt(birth, on)!, v = at(values, on);
+  if (age < 60) bad(`عمره ${age} سنة. التعويض لمن أتم الستين (المادة 19)`);
+  if (S.net.y >= 15) bad("أكمل 15 سنة ممارسة، فلا تنطبق عليه المادة 19");
+  if (S.net.y < 1) bad("لم يكمل سنة ممارسة واحدة، فلا سنوات يُحسب عنها التعويض");
+  return { ...S, years: S.net.y, amount: Math.round(v.value * S.net.y * 100) / 100, currency: v.currency, full: v.value, text: `التعويض = المعاش الكامل ${v.value} × ${S.net.y} سنة ممارسة تامة. القيمة سارية بتاريخ الإحالة ${on}.` };
 }
 export function computeCase(c: any, values: Value[]) {
   if (!values.length) bad("لم تُدخل قيمة المعاش الكامل بعد. أضفها مع سندها من الإعدادات أولاً");
@@ -29,7 +48,7 @@ export function computeCase(c: any, values: Value[]) {
   return { ...R, currency: at(values, R.startDate).currency };
 }
 
-const nextDay = (d: string) => new Date(Date.parse(d + "T00:00:00Z") + 864e5).toISOString().slice(0, 10), prevDay = (d: string) => new Date(Date.parse(d + "T00:00:00Z") - 864e5).toISOString().slice(0, 10);
+export const nextDay = (d: string) => new Date(Date.parse(d + "T00:00:00Z") + 864e5).toISOString().slice(0, 10), prevDay = (d: string) => new Date(Date.parse(d + "T00:00:00Z") - 864e5).toISOString().slice(0, 10);
 const heirCase = (h: any) => ({ name: h.full_name, relation: h.relation, birth: h.birth_date, student: h.student, disabled: h.disabled, married: h.married, hasIncome: h.has_income, remarried: h.remarried, dependent: h.dependent, stopDate: h.stop_on ?? "", stopReason: h.stop_reason ?? "" });
 /**
  * أهلية وارث من بدء معاش الورثة، وآخر يوم استحقاق.

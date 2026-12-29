@@ -4,7 +4,7 @@ export type Val = { from: string; value: number; currency: string };
 export type Values = { pension: Val[]; aid: Val[] };
 export type Input = { type: "ordinary" | "health"; birth: string; start: string; master: string; date: string; occupational?: boolean };
 export type Family = { spouses: number; children: number; parents: number; sisters: number };
-export type Point = { date: string; age: number | null; net: Net; netText: string; years: number; checks: Check[]; ok: boolean; monthly: number; steps: string[]; aid: { amount: number; steps: string[] } | null };
+export type Point = { date: string; age: number | null; net: Net; netText: string; years: number; checks: Check[]; ok: boolean; monthly: number; /** تعويض لمرة واحدة بدل المعاش (المادة 19) */ lump: number; steps: string[]; aid: { amount: number; steps: string[] } | null };
 const now = (t: Val[], today: string) => t.filter((v) => v.from <= today).at(-1) ?? null;
 
 export function estimate(C: any, i: Input, v: Values, today: string) {
@@ -16,7 +16,7 @@ export function estimate(C: any, i: Input, v: Values, today: string) {
     const s = service(date), age = C.ageAt(i.birth || null, date) as number | null, years = C.adoptYears(s.net, "floor"), checks = legalChecks(i.type, s.net, age);
     const R = i.type === "health" ? C.bracketPension(P.value, s.net, !!i.occupational, "الحالة الصحية") : C.ordinaryPension(P.value, years.years);
     const aid = A && i.birth ? C.retirementAid({ type: i.type, joinDate: i.start, birthDate: i.birth, retirementDate: date, requestedHalfAid: true }, { net: s.net }, C.settingsWith({ aidTable: [{ from: "1900-01-01", value: A.value }] })) : null;
-    return { date, age, net: s.net, netText: C.fmtYMD(s.net), years: years.years, checks, ok: !checks.some((c) => c.level === "warn"), monthly: R.amount, steps: [...s.steps, years.text, ...R.steps], aid: aid && { amount: aid.amount, steps: aid.steps } };
+    return { date, age, net: s.net, netText: C.fmtYMD(s.net), years: years.years, checks, ok: !checks.some((c) => c.level === "warn"), monthly: R.amount, lump: i.type === "ordinary" && age !== null && age >= 60 && s.net.y < 15 ? P.value * s.net.y : 0, steps: [...s.steps, years.text, ...R.steps], aid: aid && { amount: aid.amount, steps: aid.steps } };
   };
   const err = service(i.date).error; if (err) return { error: err as string };
   /** أول يوم تبلغ فيه الممارسة الصافية n سنة: المدة تزيد مع التاريخ، فيُبحث عنه بالتنصيف. */

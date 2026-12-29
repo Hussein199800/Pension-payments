@@ -3,6 +3,7 @@ import { config } from "./config.ts";
 
 pg.types.setTypeParser(1082, (v) => v);          // date كنص دون انزياح المنطقة الزمنية
 pg.types.setTypeParser(20, (v) => Number(v));    // المعرّفات
+pg.types.setTypeParser(1016 as any, (v: string) => v.slice(1, -1).split(",").filter(Boolean).map(Number)); // bigint[]
 export const pool = new pg.Pool({ connectionString: config.databaseUrl, max: 20 });
 
 export type Role = "admin" | "central" | "branch" | "lawyer";

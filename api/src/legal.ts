@@ -5,10 +5,13 @@ export type Check = { level: "ok" | "warn" | "info"; text: string; refs: string[
 
 const over = (n: Net, y: number) => n.y > y || (n.y === y && (n.m > 0 || n.d > 0));
 
-export function legalChecks(type: "ordinary" | "health", net: Net, age: number | null): Check[] {
+export function legalChecks(type: "ordinary" | "health" | "lump", net: Net, age: number | null): Check[] {
   if (type === "health") return [
     { level: "info", text: "يثبت العجز بتقرير لجنة طبية يصدر بتشكيلها قرار مجلس الإدارة، وينشأ الحق من تاريخ ثبوته.", refs: ["31-21", "31-26"] },
   ];
+  if (type === "lump") return age !== null && age >= 60 && net.y < 15
+    ? [{ level: "ok", text: "أتم الستين ولم يكمل 15 سنة ممارسة: يستحق تعويضاً لمرة واحدة، يعادل المعاش الكامل مضروباً بسنوات ممارسته.", refs: ["31-19"] }]
+    : [{ level: "warn", text: "التعويض لمرة واحدة لمن أتم الستين ولم يكمل 15 سنة ممارسة.", refs: ["31-19"] }];
   if (net.y >= 30) return [{ level: "ok", text: "أتم 30 سنة ممارسة: يحق له الطلب في أي سن، ويستحق المعاش الكامل.", refs: ["31-13", "31-17"] }];
   if (net.y >= 25) return [{ level: "ok", text: "بلغت ممارسته 25 سنة: يستحق معاشاً جزئياً دون شرط إتمام الستين.", refs: ["31-18"] }];
   if (age === null) return [{ level: "warn", text: "أدخل تاريخ الميلاد للتحقق من شرط السن.", refs: ["31-13", "31-18"] }];
@@ -16,6 +19,7 @@ export function legalChecks(type: "ordinary" | "health", net: Net, age: number |
     ? [{ level: "ok", text: "مارس أكثر من 15 سنة وأتم الستين: يستحق معاشاً جزئياً.", refs: ["31-13", "31-18"] }]
     : [{ level: "warn", text: `عمره ${age} سنة وممارسته أقل من 25 سنة. نص القانون يشترط لهذا المعاش إتمام الستين.`, refs: ["31-18"] }];
   return age >= 60
-    ? [{ level: "warn", text: "أتم الستين ولم تتجاوز ممارسته 15 سنة. نص القانون يعطيه تعويضاً يُصرف مرة واحدة، لا معاشاً شهرياً.", refs: ["31-19"] }]
+    ? [net.y < 15 ? { level: "warn", text: "أتم الستين ولم يكمل 15 سنة ممارسة: يستحق تعويضاً يُصرف مرة واحدة، لا معاشاً شهرياً.", refs: ["31-19"] }
+      : { level: "warn", text: "أتم الستين وأكمل 15 سنة تماماً دون زيادة. المعاش لمن زاد عنها والتعويض لمن لم يكملها، ولا نص لحالته؛ راجع المختص.", refs: ["31-18", "31-19"] }]
     : [{ level: "warn", text: "لم يتم الستين ولم تتجاوز ممارسته 15 سنة: لا تتحقق شروط الإحالة العادية.", refs: ["31-13", "31-18"] }];
 }

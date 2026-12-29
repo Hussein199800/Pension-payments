@@ -33,7 +33,7 @@ async function fullFile(q: Q, id: number, lawyer: boolean) {
     await q("SELECT * FROM pensions_v WHERE lawyer_id=$1 AND kind='own'", [id]),
     await q(`SELECT s.id, s.pension_id, h.full_name heir_name, r.name reason, s.details, s.suspended_on, s.requested_by_party, s.reactivation_steps, s.executed_at, s.lifted_on, s.lift_note${lawyer ? "" : ", u.full_name executed_by, u2.full_name lifted_by"}
              FROM suspensions s JOIN suspension_reasons r ON r.id=s.reason_id JOIN users u ON u.id=s.executed_by LEFT JOIN users u2 ON u2.id=s.lifted_by JOIN pensions n ON n.id=s.pension_id LEFT JOIN heirs h ON h.id=n.heir_id WHERE s.lawyer_id=$1 ORDER BY s.id DESC`, [id]),
-    await q(`SELECT p.id, p.month, p.amount, p.currency, p.status, p.display_status, p.pay_by, p.approved_at, p.listed_at, p.paid_on, p.paid_ref, pl.number list_number, coalesce(p.paid_ref, pl.financial_ref) financial_ref, p.cancel_decision${lawyer ? "" : ", p.notes, p.death_hold"}
+    await q(`SELECT p.id, p.month, p.amount, p.currency, p.diff, p.status, p.display_status, p.pay_by, p.approved_at, p.listed_at, p.paid_on, p.paid_ref, pl.number list_number, coalesce(p.paid_ref, pl.financial_ref) financial_ref, p.cancel_decision${lawyer ? "" : ", p.notes, p.death_hold"}
              FROM payments_v p LEFT JOIN pay_lists pl ON pl.id=p.list_id WHERE p.lawyer_id=$1 AND p.kind='own' ORDER BY p.month DESC`, [id]),
   ];
   const amounts = pension ? await q(`SELECT a.amount, a.currency, a.effective_from, a.reason, a.decision_ref, a.created_at FROM pension_amounts a WHERE pension_id=$1 ORDER BY effective_from DESC, id DESC`, [pension.id]) : [];
@@ -42,7 +42,7 @@ async function fullFile(q: Q, id: number, lawyer: boolean) {
   const heirs = death ? await q("SELECT id, full_name FROM heirs WHERE lawyer_id=$1 AND removed_at IS NULL ORDER BY id", [id]) : [];
   const app = apps[0];
   const timeline = app ? await q(`SELECT e.id, e.at, e.action, e.from_status, e.to_status, e.note${lawyer ? "" : ", u.full_name actor"} FROM application_events e LEFT JOIN users u ON u.id=e.actor_id WHERE application_id=$1 ORDER BY e.id`, [app.id]) : [];
-  const aids = await q("SELECT g.id, g.kind, g.amount, g.currency, g.decision_number, g.decision_date, g.details->'steps' steps, p.status, p.paid_on, p.paid_ref FROM aid_grants g JOIN aid_payees p ON p.grant_id=g.id WHERE g.lawyer_id=$1 AND g.kind='retirement' AND g.status='approved'", [id]);
+  const aids = await q("SELECT g.id, g.kind, g.amount, g.currency, g.decision_number, g.decision_date, g.details->'steps' steps, p.status, p.paid_on, p.paid_ref FROM aid_grants g JOIN aid_payees p ON p.grant_id=g.id WHERE g.lawyer_id=$1 AND g.kind<>'death' AND g.status='approved'", [id]);
   const designations = await q("SELECT id, full_name, relation, letter_ref, letter_date FROM aid_designations WHERE lawyer_id=$1 AND revoked_at IS NULL ORDER BY id", [id]);
   // شرح احتساب راتبه كما اعتُمد؛ لا يظهر قبل الاعتماد
   const [calc] = await q("SELECT calc_amount amount, calc_currency currency, calc_years years, calc_details details FROM applications WHERE lawyer_id=$1 AND status IN ('approved','completed') ORDER BY id DESC LIMIT 1", [id]);
